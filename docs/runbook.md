@@ -41,6 +41,10 @@
     - **客户端 IP（2026-08-15 二次调查后解决）**：LiteLLM 实为支持 XFF——`general_settings.use_x_forwarded_for: true`（config.yaml 已加）即记录 nginx 传来的 `X-Forwarded-For`（consoled 取首跳）；此前记的是 nginx 容器地址（172.18.x，历史行页面标注「经 nginx」）。仅当上游为可信反代时开启：litellm 端口只在 docker 网内可达，安全。已实测：工作站经公网调用，日志记录真实出口 IP。
    **本地集成实测（2026-08-15）**：4 镜像本地构建 + 4 容器栈（wireguard 用隔离 netns 冒烟）——admin 容器内登录、console→docker.sock→wg sidecar 的 `wg show`/`wg set peer` 链路、`/mcp/register` 触发 `docker restart private-llm-mcp-hub`（容器 StartedAt 实变）、external-mcp.json 跨容器共享写读、LiteLLM 缺席容错，全部通过。
 11. **协议兼容层（2026-08-15，issue #9）**：nginx 与 LiteLLM 之间新增 compat-proxy（`compat/compat_proxy.py`，容器 `private-llm-compat:8400`，Starlette 单文件，随 compose 第 7 服务部署）。背景：[`tools/agent-compat/`](../tools/agent-compat/) 矩阵实测 forced tool choice 和内联 system 消息存在上游兼容差异。独立代理在 LiteLLM 解析前执行确定性规范化：单工具 forced choice 改写、多工具 forced choice 稳定 400、内联 system 合并、OpenAI 流式 finish_reason 修正，以及 DSML arguments 的安全 JSON 规范化。无变换请求保持原始字节透传；鉴权、路由和记账仍由 LiteLLM 负责。
+12. **输出守护（2026-12-09）**：compat 按模型组提供两道输出侧守护，`.env` 配置、默认关闭（格式均为 `模型组:数值,*:数值`）。背景：思考型模型在大上下文里思考打转，客户端给的 131072 输出上限被全部烧在 reasoning 上，每轮约 24 分钟后以 length 空手而归，“继续”只会重放同一段上下文再打转。
+    - **输出上限钳制 `COMPAT_MAX_TOKENS_CAPS`**：请求的输出 token 上限超出即压到上限，让失控更快结束；响应头 `x-portal-max-tokens-capped`，指标 `compat.max_tokens_clamped`。
+    - **思考预算注入 `COMPAT_THINKING_BUDGETS`**：请求不带预算或带得更大时设为预算，客户端自带更小预算时以客户端为准；支持该参数的上游会在思考到预算时强制结束思考并接着作答（finish=stop），对话得以自行延续。响应头 `x-portal-thinking-budget`，指标 `compat.thinking_budget_applied`。OpenAI 协议写顶层 `thinking_budget`，Anthropic 协议写 `extra_body`（顶层字段会被协议转换丢弃）。
+    - **思考预算只对支持 `thinking_budget` 的上游开启**（TensorFold 实测支持；不支持的上游可能对未知字段报 400，等于把该模型组的请求全部打挂）。数值取法：预算略高于日常思考峰值（留数倍余量），钳制低于客户端常要的输出上限。未命中的请求保持原始字节透传。
 
 ## 2. VPS 部署（一次性）
 
@@ -240,6 +244,8 @@ docker compose logs -f console mcp-hub onboardd               # 单看三服务
 docker logs --tail 200 private-llm-compat
 #   对账：同一报文分别打 /v1/messages 与 /v1/messages/count_tokens，两条 compat.transform
 #   的 norm_hash 应一致（= 同一有效消息序列，US-13 验收口径）
+# 输出守护命中情况（§1.12）：钳制/注入只在发生时打点，requested 为客户端原值
+docker logs --tail 500 private-llm-compat | grep -E 'max_tokens_clamped|thinking_budget_applied'
 # compat 回滚（兼容层自身故障时；恢复 = git 还原后重跑 deploy.sh）
 cd ~/LLM-Portal && git checkout <compat 之前的提交> -- vps/   # 或手改 nginx conf 去掉三个 = location
 cd ~/LLM-Portal/vps && ./deploy.sh                        # 重渲染 nginx，三条路径回直达 litellm

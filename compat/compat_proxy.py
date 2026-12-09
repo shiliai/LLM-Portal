@@ -20,6 +20,13 @@
      keep_last）。最后一条 user 消息的图片不动，除非留着仍会超上限；占位符走
      `[IMAGE_EVICTED: …]` 约定；`/count_tokens` 同规则；裁剪发生时响应带
      x-portal-images-pruned 计数头，指标记 compat.image_evict。
+  5. 输出上限钳制（COMPAT_MAX_TOKENS_CAPS）：配置了上限的模型组，请求的输出 token
+     上限超出即压到上限；钳制发生时响应带 x-portal-max-tokens-capped，指标记
+     compat.max_tokens_clamped。未超上限的请求不受影响。
+  6. 思考预算注入（COMPAT_THINKING_BUDGETS）：配置了预算的模型组，请求不带预算或
+     带得更大时设为预算（上游思考到预算即被强制结束、接着作答，失控的思考循环因此
+     能自行收场而不是耗尽输出上限）；客户端自带更小预算时以客户端为准。注入发生时
+     响应带 x-portal-thinking-budget，指标记 compat.thinking_budget_applied。
 
 原则：请求不命中任何规则 → 原始字节透传（保护 prompt cache 前缀与上游语义）；
 SSE 逐行流式转发、绝不缓冲完整响应；指标脱敏——只记规则版本/索引/哈希，
@@ -63,6 +70,27 @@ US13_VERSION = "us13-v1"
 PROXY_PATHS = ("/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions")
 OPTIMIZER = ContextOptimizer(policy_provider=MONITOR.context_optimization_policy)
 LIVE_REQUESTS = LiveRequests(os.environ.get("LIVE_REQUESTS_DB") or MONITOR.db_path.with_name("live-requests.db"))
+
+
+def parse_group_ints(raw: str) -> dict[str, int]:
+    """`group:65536,other:32768,*:4096` → mapping；畸形条目丢弃（输出上限与思考预算共用）。"""
+    values: dict[str, int] = {}
+    for item in (raw or "").split(","):
+        name, sep, value = item.strip().rpartition(":")
+        name = name.strip()
+        if not sep or not name:
+            continue
+        try:
+            limit = int(value.strip())
+        except ValueError:
+            continue
+        if limit >= 1:
+            values[name] = limit
+    return values
+
+
+MAX_TOKENS_CAPS = parse_group_ints(os.environ.get("COMPAT_MAX_TOKENS_CAPS", ""))
+THINKING_BUDGETS = parse_group_ints(os.environ.get("COMPAT_THINKING_BUDGETS", ""))
 
 # 逐跳头 + 交给 httpx 按目标重建的头（Host/Content-Length/Accept-Encoding）；
 # Authorization、x-api-key、anthropic-version、anthropic-beta、X-Forwarded-For 等一律原样透传
@@ -189,6 +217,78 @@ def rewrite_forced_tool_choice(body: dict, proto: str) -> dict | None:
             rewritten["disable_parallel_tool_use"] = tc["disable_parallel_tool_use"]
         body["tool_choice"] = rewritten
     return {"from": "required" if proto == "openai" else "any", "to": name, "tools": len(tools)}
+
+
+def clamp_max_tokens(body: dict, proto: str, caps: dict[str, int]) -> dict | None:
+    """输出上限钳制：配置了上限的模型组，请求的输出 token 上限超出即压到上限。
+
+    背景（2026-12-09）：DeepSeek-V4.1-Flash 在约 17 万 token 上下文里思考打转，客户端
+    给的 131072 输出上限被全部烧在 reasoning 上，每次约 24 分钟才以 length 收场；
+    钳到 65536 让同类失控在约 12 分钟内结束。思考是否失控由模型决定，本层只限定
+    单次回复最长能跑多久。就地修改并返回 {model, capped, requested: {字段: 原值}}；
+    未命中（组未配置 / 未超出 / 取值不是正整数）返回 None，调用方保持原始字节透传。
+    """
+    model = body.get("model")
+    if not isinstance(model, str) or not model or not caps:
+        return None
+    cap = caps.get(model) or caps.get("*")
+    if not cap:
+        return None
+    requested: dict[str, int] = {}
+    for name in (("max_tokens", "max_completion_tokens") if proto == "openai" else ("max_tokens",)):
+        value = body.get(name)
+        # bool 是 int 的子类；0/负数/小数/字符串交 LiteLLM 与上游按原生语义报错
+        if isinstance(value, bool) or not isinstance(value, int) or value <= cap:
+            continue
+        body[name] = cap
+        requested[name] = value
+    return {"model": model, "capped": cap, "requested": requested} if requested else None
+
+
+def apply_thinking_budget(body: dict, proto: str, budgets: dict[str, int]) -> dict | None:
+    """思考预算注入：配置了预算的模型组，请求不带预算或带得更大时设为预算。
+
+    背景（2026-12-09）：DeepSeek-V4.1-Flash 思考打转时，输出上限钳制只能让它更快以
+    length 收场；上游（TensorFold）支持按请求 thinking_budget——思考到预算即被强制
+    结束、模型接着作答（finish=stop），对话得以自行延续。预算 ≤0 等同不限。
+
+    落点：OpenAI 协议写顶层 thinking_budget（经 LiteLLM 直通）；Anthropic 协议写
+    extra_body——顶层字段会被 Anthropic→OpenAI 转换丢弃，实测只有 extra_body 到达上游。
+    客户端自带更小预算时以客户端为准；取值类型非法（非整数）时不碰，交 LiteLLM 与
+    上游按原生语义报错。就地修改并返回 {model, budget, requested}（requested 为客户端
+    原值，未带或原值不限时为 None）；未命中返回 None，调用方保持原始字节透传。
+    """
+    model = body.get("model")
+    if not isinstance(model, str) or not model or not budgets:
+        return None
+    budget = budgets.get(model) or budgets.get("*")
+    if not budget:
+        return None
+    extra = body.get("extra_body")
+    containers = [] if proto == "anthropic" else [body]
+    if isinstance(extra, dict):
+        containers.append(extra)
+    for container in containers:
+        current = container.get("thinking_budget")
+        if isinstance(current, bool):
+            return None
+        if isinstance(current, int):
+            if 0 < current <= budget:
+                return None
+            container["thinking_budget"] = budget
+            return {"model": model, "budget": budget, "requested": current if current > 0 else None}
+        if current is not None:
+            return None
+    if proto == "anthropic":
+        if extra is None:
+            extra = {}
+            body["extra_body"] = extra
+        if not isinstance(extra, dict):
+            return None  # extra_body 非对象：不覆盖客户端的取值
+        extra["thinking_budget"] = budget
+    else:
+        body["thinking_budget"] = budget
+    return {"model": model, "budget": budget, "requested": None}
 
 
 # DeepSeek 原生 DSML 工具调用标记：forced（指定函数）路径下 vLLM 会把裸标记文本放进
@@ -426,6 +526,8 @@ async def compat_proxy(request: Request) -> Response:
 
     out_body = raw
     images_pruned = 0
+    cap_info = None
+    budget_info = None
     try:
         parsed = json.loads(raw) if raw else None
     except ValueError:
@@ -444,7 +546,11 @@ async def compat_proxy(request: Request) -> Response:
         dsml_info = normalize_dsml_history(parsed) if proto == "openai" else None
         optimized, optimization_info = OPTIMIZER.transform(parsed, credential)
         parsed = optimized
-        if tc_info or sys_info or dsml_info:
+        cap_info = clamp_max_tokens(parsed, proto, MAX_TOKENS_CAPS)
+        # count_tokens 不生成，没有思考可限
+        if not path.endswith("/count_tokens"):
+            budget_info = apply_thinking_budget(parsed, proto, THINKING_BUDGETS)
+        if tc_info or sys_info or dsml_info or cap_info or budget_info:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if tc_info:
                 metric("compat.tool_choice_rewrite", endpoint=path, **tc_info)
@@ -452,6 +558,12 @@ async def compat_proxy(request: Request) -> Response:
                 metric("compat.transform", rule=US13_VERSION, endpoint=path, **sys_info)
             if dsml_info:
                 metric("compat.dsml_args_normalized", endpoint=path, side="request", **dsml_info)
+            if cap_info:
+                metric("compat.max_tokens_clamped", endpoint=path, model=cap_info["model"],
+                       capped=cap_info["capped"], requested=cap_info["requested"])
+            if budget_info:
+                metric("compat.thinking_budget_applied", endpoint=path, model=budget_info["model"],
+                       budget=budget_info["budget"], requested=budget_info["requested"])
         if optimization_info["enabled"] and optimization_info["changed"]:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if optimization_info["mode"] != "off":
@@ -486,6 +598,10 @@ async def compat_proxy(request: Request) -> Response:
     header_pairs = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in upstream.headers.items() if k.lower() not in RESP_DROP]
     if images_pruned:
         header_pairs.append((b"x-portal-images-pruned", str(images_pruned).encode()))
+    if cap_info:
+        header_pairs.append((b"x-portal-max-tokens-capped", str(cap_info["capped"]).encode()))
+    if budget_info:
+        header_pairs.append((b"x-portal-thinking-budget", str(budget_info["budget"]).encode()))
     headers = Headers(raw=header_pairs)
     content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
     # OpenAI 非流式响应：forced 路径下 vLLM 会回 DSML 标记文本作 arguments——读转 JSON 再回客户端。
