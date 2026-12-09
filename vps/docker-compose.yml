@@ -66,6 +66,10 @@ services:
       CONTEXT_OPTIMIZATION_IMAGE_LIMITS: ${CONTEXT_OPTIMIZATION_IMAGE_LIMITS:-}
       CONTEXT_OPTIMIZATION_IMAGE_KEEP_LAST: ${CONTEXT_OPTIMIZATION_IMAGE_KEEP_LAST:-8}
       CONTEXT_OPTIMIZATION_IMAGE_GUARD: ${CONTEXT_OPTIMIZATION_IMAGE_GUARD:-on}
+      # 输出上限钳制：模型组:上限，逗号分隔（如 DeepSeek-V4.1-Flash-1017:65536）；留空=不钳制
+      COMPAT_MAX_TOKENS_CAPS: ${COMPAT_MAX_TOKENS_CAPS:-}
+      # 思考预算：模型组:预算 token，逗号分隔（如 DeepSeek-V4.1-Flash-1017:16384）；留空=不注入
+      COMPAT_THINKING_BUDGETS: ${COMPAT_THINKING_BUDGETS:-}
     volumes:
       - /var/lib/private-llm/conversation-monitor:/var/lib/private-llm/conversation-monitor
     ports:
