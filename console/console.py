@@ -374,9 +374,10 @@ def active_totp() -> tuple[str, str]:
 # ---------------------------------------------------------------- Key 明文保险库
 
 try:
-    from cryptography.fernet import Fernet
+    from cryptography.fernet import Fernet, InvalidToken
 except ImportError:            # 容器镜像经 fastmcp 传递依赖必有；本地裸跑提示
     Fernet = None
+    InvalidToken = ValueError
 
 if Fernet is not None:
     if VAULT_KEY_PATH.exists():
@@ -2451,10 +2452,31 @@ except ModuleNotFoundError:
 CLOUD_FORWARD_TOKEN = os.environ.get("CLOUD_FORWARD_TOKEN", "")
 CLOUD_BASE = os.environ.get("CLOUD_FORWARD_BASE", "http://private-llm-console:8300/internal/cloud").rstrip("/")
 _cloud_store = CloudStore(STATE_DIR / "cloud-accounts.db", _vault_fernet) if _vault_fernet else None
+_cloud_proxy_store = CloudStore(STATE_DIR / "cloud-proxies.db", _vault_fernet) if _vault_fernet else None
 
 
 def cloud_public(a):
-    return {k: a[k] for k in ("id", "name", "provider", "models", "groups", "enabled", "proxy_type", "proxy_host", "proxy_port")}
+    row = {k: a[k] for k in ("id", "name", "provider", "models", "groups", "enabled", "proxy_type", "proxy_host", "proxy_port")}
+    row["proxy_id"] = a.get("proxy_id")
+    return row
+
+
+def cloud_account_proxy_url(account):
+    """Resolve named references on every request; broken references fail closed."""
+    ident = account.get("proxy_id")
+    if "proxy_id" in account and (not isinstance(ident, str) or (ident and not re.fullmatch(r"[0-9a-f]{32}", ident))):
+        raise ValueError("proxy unavailable")
+    if ident:
+        try:
+            proxy = _cloud_proxy_store.get(ident) if _cloud_proxy_store else None
+            if not proxy or not proxy.get("enabled"):
+                raise ValueError("proxy unavailable")
+            return cloud_proxy_url(proxy["proxy_type"], proxy["proxy_host"], proxy["proxy_port"], proxy["proxy_username"], proxy["proxy_password"])
+        except (sqlite3.Error, InvalidToken, KeyError, TypeError, ValueError):
+            raise ValueError("proxy unavailable") from None
+    if ident == "":
+        return None
+    return cloud_proxy_url(account["proxy_type"], account["proxy_host"], account["proxy_port"], account["proxy_username"], account["proxy_password"])
 
 
 def cloud_account_input(body, old=None):
@@ -2481,6 +2503,20 @@ def cloud_account_input(body, old=None):
     key = body.get("key") or old.get("key", "")
     if not isinstance(key, str) or not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
         raise ValueError("invalid key")
+    if "proxy_id" in body and body["proxy_id"] is None:
+        raise ValueError("invalid proxy reference")
+    proxy_id = body.get("proxy_id", old.get("proxy_id"))
+    if proxy_id is not None:
+        if not isinstance(proxy_id, str) or (proxy_id and not re.fullmatch(r"[0-9a-f]{32}", proxy_id)):
+            raise ValueError("invalid proxy reference")
+        if proxy_id and proxy_id != old.get("proxy_id"):
+            selected = _cloud_proxy_store.get(proxy_id) if _cloud_proxy_store else None
+            if not selected or not selected.get("enabled"):
+                raise ValueError("proxy unavailable")
+        return {"id": old.get("id") or secrets.token_hex(16), "name": name, "provider": provider,
+                "models": [{"name": m["name"], "upstream_model": m["upstream_model"]} for m in models],
+                "groups": sorted(set(groups)), "enabled": enabled, "key": key, "proxy_id": proxy_id,
+                "proxy_type": "direct", "proxy_host": "", "proxy_port": 0, "proxy_username": "", "proxy_password": ""}
     clear = body.get("clear_proxy", False)
     if not isinstance(clear, bool):
         raise ValueError("invalid clear_proxy")
@@ -2497,6 +2533,91 @@ def cloud_account_input(body, old=None):
             "models": [{"name": m["name"], "upstream_model": m["upstream_model"]} for m in models],
             "groups": sorted(set(groups)), "enabled": enabled, "key": key, "proxy_type": kind,
             "proxy_host": host, "proxy_port": port, "proxy_username": username, "proxy_password": password}
+
+
+def cloud_proxy_public(proxy):
+    return {k: proxy[k] for k in ("id", "name", "proxy_type", "proxy_host", "proxy_port", "enabled")}
+
+
+def cloud_proxy_input(body, old=None):
+    old = old or {}
+    name = body.get("name", old.get("name", ""))
+    kind = body.get("proxy_type", old.get("proxy_type", ""))
+    host = body.get("proxy_host", old.get("proxy_host", ""))
+    port = body.get("proxy_port", old.get("proxy_port", 0))
+    enabled = body.get("enabled", old.get("enabled", True))
+    clear = body.get("clear_auth", False)
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or kind not in ("http", "socks5") or not isinstance(enabled, bool) or not isinstance(clear, bool):
+        raise ValueError("invalid proxy")
+    same = (kind, host, port) == (old.get("proxy_type"), old.get("proxy_host"), old.get("proxy_port"))
+    username = "" if clear else (body.get("proxy_username") or (old.get("proxy_username", "") if same else ""))
+    same_user = same and username == old.get("proxy_username", "")
+    password = "" if clear else (body.get("proxy_password") or (old.get("proxy_password", "") if same_user else ""))
+    cloud_proxy_url(kind, host, port, username, password)
+    return {"id": old.get("id") or secrets.token_hex(16), "name": name, "proxy_type": kind,
+            "proxy_host": host, "proxy_port": port, "proxy_username": username, "proxy_password": password,
+            "enabled": enabled}
+
+
+async def cloud_probe_proxy(proxy):
+    """Check official TLS endpoints without sending an API key or following redirects."""
+    url = cloud_proxy_url(proxy["proxy_type"], proxy["proxy_host"], proxy["proxy_port"], proxy["proxy_username"], proxy["proxy_password"])
+
+    async def check(provider, target):
+        try:
+            async with httpx.AsyncClient(proxy=url, trust_env=False, follow_redirects=False, timeout=10) as client:
+                response = await client.get(target, headers={"anthropic-version": "2023-06-01"} if provider == "anthropic" else {})
+            return {"provider": provider, "reachable": True, "status": response.status_code,
+                    "auth_required": response.status_code == 401}
+        except (httpx.HTTPError, ValueError, ImportError):
+            return {"provider": provider, "reachable": False, "status": None, "auth_required": False}
+
+    return await asyncio.gather(check("openai", "https://api.openai.com/v1/models"),
+                                check("anthropic", "https://api.anthropic.com/v1/models"))
+
+
+@serialized_mcp_mutation
+async def api_cloud_proxies(request: Request) -> Response:
+    sess = await require(request)
+    if isinstance(sess, JSONResponse):
+        return sess
+    if not _cloud_proxy_store:
+        return jerr("cloud proxy encryption unavailable", 503)
+    try:
+        if request.method == "GET":
+            return JSONResponse({"proxies": [cloud_proxy_public(p) for p in _cloud_proxy_store.all()]})
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("invalid request")
+        ident = body.get("id", "")
+        if not isinstance(ident, str) or (ident and not re.fullmatch(r"[0-9a-f]{32}", ident)):
+            raise ValueError("invalid proxy id")
+        old = _cloud_proxy_store.get(ident) if ident else None
+        if ident and not old:
+            return jerr("unknown cloud proxy", 404)
+        action = body.get("action", "save")
+        if action == "probe":
+            if not old:
+                return jerr("unknown cloud proxy", 404)
+            return JSONResponse({"results": await cloud_probe_proxy(old)})
+        if action == "delete":
+            if not old:
+                return jerr("unknown cloud proxy", 404)
+            if _cloud_store and any(a.get("proxy_id") == ident for a in _cloud_store.all()):
+                return jerr("proxy is referenced by cloud accounts", 409)
+            _cloud_proxy_store.delete(ident)
+            return JSONResponse({"ok": True})
+        if action != "save":
+            raise ValueError("invalid action")
+        proxy = cloud_proxy_input(body, old)
+        if any(p["name"] == proxy["name"] and p["id"] != proxy["id"] for p in _cloud_proxy_store.all()):
+            return jerr("duplicate proxy name", 409)
+        _cloud_proxy_store.put(proxy)
+        return JSONResponse({"ok": True, "proxy": cloud_proxy_public(proxy)})
+    except (TypeError, KeyError, ValueError):
+        return jerr("invalid cloud proxy", 400)
+    except (sqlite3.Error, InvalidToken):
+        return jerr("cloud proxy storage unavailable", 503)
 
 
 def cloud_base(account):
@@ -2591,7 +2712,11 @@ async def api_cloud_accounts(request: Request) -> Response:
         if action == "probe":
             if not old:
                 return jerr("unknown cloud account", 404)
-            result = await cloud_forward(ForwardAccount(old["provider"], old["key"], cloud_proxy_url(old["proxy_type"], old["proxy_host"], old["proxy_port"], old["proxy_username"], old["proxy_password"])), "GET", "/v1/models", [], {}, b"")
+            try:
+                proxy_url = cloud_account_proxy_url(old)
+            except (ValueError, KeyError, TypeError):
+                return jerr("cloud proxy unavailable", 503)
+            result = await cloud_forward(ForwardAccount(old["provider"], old["key"], proxy_url), "GET", "/v1/models", [], {}, b"")
             if hasattr(result, "body_iterator"):
                 async for _ in result.body_iterator:
                     pass
@@ -2631,7 +2756,7 @@ async def api_cloud_accounts(request: Request) -> Response:
         return JSONResponse({"ok": True, "account": cloud_public(account)})
     except (ValueError, TypeError, KeyError):
         return jerr("invalid cloud account", 400)
-    except (RuntimeError, httpx.HTTPError, sqlite3.Error):
+    except (RuntimeError, httpx.HTTPError, sqlite3.Error, InvalidToken):
         return jerr("cloud account operation failed; account remains disabled", 502)
 
 
@@ -2646,7 +2771,10 @@ async def internal_cloud(request: Request) -> Response:
     account = _cloud_store.get(ident)
     if not account or not account["enabled"]:
         return jerr("account unavailable", 404)
-    proxy = cloud_proxy_url(account["proxy_type"], account["proxy_host"], account["proxy_port"], account["proxy_username"], account["proxy_password"])
+    try:
+        proxy = cloud_account_proxy_url(account)
+    except (ValueError, KeyError, TypeError):
+        return jerr("cloud proxy unavailable", 503)
     return await cloud_forward(ForwardAccount(account["provider"], account["key"], proxy), request.method,
                                "/v1/" + request.path_params["path"], list(request.query_params.multi_items()), request.headers, await request.body())
 
@@ -3880,6 +4008,7 @@ api_routes = [
     Route("/native/v1/{path:path}", api_native, methods=["POST"]),
     Route("/console/api/native/usage", api_native_usage, methods=["GET"]),
     Route("/internal/cloud/{ident}/v1/{path:path}", internal_cloud, methods=["GET", "POST"]),
+    Route("/console/api/cloud/proxies", api_cloud_proxies, methods=["GET", "POST"]),
     Route("/console/api/cloud", api_cloud_accounts, methods=["GET", "POST"]),
     Route("/console/api/login", api_login, methods=["POST"]),
     Route("/console/api/admin-login/state", api_admin_login_state, methods=["GET"]),

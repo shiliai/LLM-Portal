@@ -275,7 +275,7 @@ Set `CONSOLE_USAGE_PASSWORD` to `openssl rand -hex 24` in `vps/.env` before depl
 
 ### 云端账号
 
-在 `vps/.env` 设置独立随机的 `CLOUD_FORWARD_TOKEN`（例如 `openssl rand -hex 32`），该根密钥只提供给 console；留空时云账号管理与内部转发不可用。console 用 HMAC-SHA256 为每个账号派生内部令牌，写入该账号的 LiteLLM deployment，令牌不能跨账号使用。不要将该值用于用户虚拟 Key。控制台「云端账号」可登记 OpenAI 或 Anthropic 官方 Key，配置模型、分组与各自的直连、HTTP CONNECT 或 SOCKS5 出口，并测试、轮换、禁用或删除。编辑时秘密留空会保留，改用直连明确清除代理；更换代理地址或端口时不会沿用旧认证。官方 Key 与代理认证只以密文保存在 console 数据目录，备份和恢复时须同时保存 `cloud-accounts.db` 与 `keyvault.key`，并限制文件及备份访问权限；丢失密钥文件后必须重新登记账号。
+在 `vps/.env` 设置独立随机的 `CLOUD_FORWARD_TOKEN`（例如 `openssl rand -hex 32`），该根密钥只提供给 console；留空时云账号管理与内部转发不可用。console 用 HMAC-SHA256 为每个账号派生内部令牌，写入该账号的 LiteLLM deployment，令牌不能跨账号使用。不要将该值用于用户虚拟 Key。控制台「云端账号」可登记 OpenAI 或 Anthropic 官方 Key，配置模型、分组和出口，并测试、轮换、禁用或删除。在「云端账号」页面先创建命名 HTTP CONNECT 或 SOCKS5 代理，可独立测试到两家官方 HTTPS 的连通性；未提供 Key 时的 401/403 说明 TLS 可达；401 表示需要鉴权，403 表示访问被拒绝，两者均不能证明账号 Key 有效。一个代理可供多个账号选择，修改后新请求立即使用新配置；禁用或缺失时引用账号拒绝请求，不会回退直连，引用中的代理不可删除。已有账号的内嵌代理继续生效，也可改选命名代理或直连。编辑代理时秘密留空会保留，可显式清除认证；更换代理地址、端口或用户名时不会沿用旧密码。官方 Key 与代理认证只以密文保存在 console 数据目录，备份和恢复时须同时保存 `cloud-accounts.db`、`cloud-proxies.db` 与 `keyvault.key`，并限制文件及备份访问权限；丢失密钥文件后必须重新登记账号。
 
 推理仍经 LiteLLM 的用户 Key、模型授权、分组与计量；最后一跳由 console 的 `/internal/cloud/` 路径鉴权后转发到固定官方 HTTPS，拒绝重定向及代理失败回落。此路径仅供容器网络使用，不得通过反向代理发布；根密钥及 LiteLLM 中的账号内部令牌均为敏感凭据，限制对 console 环境变量、LiteLLM 管理面和数据的访问。更换根密钥后原有内部令牌立即失效；逐个禁用再启用账号以重建 deployment，期间相应账号无法推理。分组使用已有路由标签，default 保持全量池语义。上游错误正文不会透传；探测和实际推理使用同一出口。变更路由时若 LiteLLM 操作失败，账号会保留禁用状态，检查 LiteLLM 可用性和 deployment 列表后重新保存；不要手工把官方 Key 填进 LiteLLM 配置。
 
