@@ -11,8 +11,8 @@ import native
 
 def test_native_authorization_limits_and_expiration():
     base = {'models': ['gpt'], 'metadata': {'group': 'team'}}
-    assert native.authorized({**base, 'budget_reset_at': '2030-01-01T00:00:00Z', 'soft_budget_cooldown': False}, 'gpt')
-    for field, value in [('blocked', True), ('is_disabled', True), ('max_budget', 1), ('soft_budget_cooldown', True), ('rpm_limit', 1), ('team_id', 'team'), ('expires', '2000-01-01T00:00:00Z')]:
+    assert native.authorized({**base, 'budget_reset_at': '2030-01-01T00:00:00Z', 'soft_budget_cooldown': False, 'user_id': None}, 'gpt')
+    for field, value in [('blocked', True), ('is_disabled', True), ('max_budget', 1), ('soft_budget_cooldown', True), ('rpm_limit', 1), ('team_id', 'team'), ('user_id', 'user-with-possible-inherited-policy'), ('expires', '2000-01-01T00:00:00Z')]:
         assert not native.authorized({**base, field: value}, 'gpt')
     assert not native.authorized(base, 'other')
     assert not native.authorized({**base, 'expires': 'bad'}, 'gpt')
