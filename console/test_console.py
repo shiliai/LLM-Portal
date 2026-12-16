@@ -1066,6 +1066,55 @@ def test_usage_logs_api_passes_filters_to_database(console_admin, monkeypatch):
                     "status": "failure", "q": "timeout"}
 
 
+def test_key_label_separates_deleted_from_never_issued_keys(console_admin):
+    """回归（2026-12-16 公网扫描器撞库）：不在有效 Key 表的哈希过去一律显示「已删除密钥」，
+    把外部 Key 误标成我们自己删过的 Key。现在只有 DeletedVerificationToken 里的才算已删除。"""
+    aliases = {"a" * 64: "unit-user"}
+    deleted = {"b" * 64: "old-laptop", "c" * 64: ""}
+    label = console_admin.key_label
+    assert label("a" * 64, aliases, deleted) == "unit-user"
+    assert label("litellm_proxy_master_key", aliases, deleted) == "管理员（master key）"
+    assert label("b" * 64, aliases, deleted) == "已删除密钥（old-laptop）"
+    assert label("c" * 64, aliases, deleted) == "已删除密钥"
+    assert label("d" * 64, aliases, deleted) == "无效密钥"
+
+
+def test_usage_logs_label_deleted_and_unknown_keys(console_admin, monkeypatch):
+    install_litellm_stub(monkeypatch, _handler)
+    active = hashlib.sha256(USER_KEY.encode()).hexdigest()
+    deleted, unknown = "b" * 64, "e" * 64
+
+    def row(ak, status):
+        return {"api_key": ak, "api_base": "", "call_type": "", "startTime": "2026-12-16T08:20:43+00:00",
+                "status": status, "model": "?"}
+
+    async def fake_logs(days, cursor, limit, key_suffix="", model="", filters=None,
+                        status="", q="", range_from=None, range_to=None):
+        return [row(active, "success"), row(deleted, "failure"), row(unknown, "failure")], None
+
+    async def fake_deleted():
+        return {deleted: "old-laptop"}
+
+    monkeypatch.setattr(console_admin, "usage_logs", fake_logs)
+    monkeypatch.setattr(console_admin, "usage_deleted_keys_db", fake_deleted)
+    monkeypatch.setattr(console_admin, "_usage_alias_cache", (0, {}))
+    monkeypatch.setattr(console_admin, "_usage_deleted_cache", (0, {}))
+    client, hdr = _admin_login(console_admin)
+    resp = client.get("/console/api/usage/logs?days=1", headers=hdr)
+    assert resp.status_code == 200
+    assert [r["alias"] for r in resp.json()["logs"]] == ["unit-user", "已删除密钥（old-laptop）", "无效密钥"]
+
+
+def test_usage_deleted_keys_falls_back_when_database_unavailable(console_admin, monkeypatch):
+    async def broken():
+        raise OSError("usage database down")
+
+    monkeypatch.setattr(console_admin, "usage_deleted_keys_db", broken)
+    monkeypatch.setattr(console_admin, "_usage_deleted_cache", (0, {"f" * 64: "kept"}))
+    # 查库失败不拖垮用量页：沿用上一次的表（冷启动时为空表，标签退化为「无效密钥」）
+    assert asyncio.run(console_admin.usage_deleted_keys()) == {"f" * 64: "kept"}
+
+
 def test_mcp_registration_uses_accessible_page_confirmation_without_native_dialogs():
     source = (CONSOLE_DIR / "static" / "mcp.html").read_text()
     assert "confirm(" not in source

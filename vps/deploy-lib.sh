@@ -23,5 +23,9 @@ ALTER ROLE console_usage PASSWORD :'usage_password';
 GRANT CONNECT ON DATABASE litellm TO console_usage;
 GRANT USAGE ON SCHEMA public TO console_usage;
 GRANT SELECT ON TABLE public."LiteLLM_SpendLogs" TO console_usage;
+-- Usage labels: tell keys we deleted apart from never-issued ones (scanner traffic); hashes/aliases only.
+-- LiteLLM creates the table on first start, so grant only when it exists (fresh volumes converge on deploy).
+DO $$ BEGIN IF to_regclass('public."LiteLLM_DeletedVerificationToken"') IS NOT NULL THEN
+  GRANT SELECT ON TABLE public."LiteLLM_DeletedVerificationToken" TO console_usage; END IF; END $$;
 SQL
 }

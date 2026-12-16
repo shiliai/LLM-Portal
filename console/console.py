@@ -82,7 +82,7 @@ from contextlib import asynccontextmanager, suppress
 import httpx
 import segno
 import uvicorn
-from usage_db import aggregate as usage_aggregate, logs as usage_logs, window as usage_window
+from usage_db import aggregate as usage_aggregate, deleted_keys as usage_deleted_keys_db, logs as usage_logs, window as usage_window
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -171,6 +171,7 @@ HANDSHAKE_ONLINE = 180  # 最近握手 3 分钟内视为在线
 PASS_THROUGH_OPENAI_PARAMS = ["reasoning_effort"]
 USAGE_KEY_CACHE_TTL = 60
 _usage_alias_cache: tuple[float, dict[str, str]] = (0, {})
+_usage_deleted_cache: tuple[float, dict[str, str]] = (0, {})
 _MCP_CONFIG_LOCK_GUARD = threading.Lock()
 _MCP_CONFIG_LOCKS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
@@ -1443,6 +1444,7 @@ async def api_usage(request: Request) -> Response:
         days = 1.0
     logs, keys = await fetch_logs(), await key_list_full()
     alias_of = {k.get("token"): k.get("key_alias") or "?" for k in keys}
+    deleted_of = await usage_deleted_keys()
     node_filter = request.query_params.get("node", "").strip().lower()[:120]
     model_filter = request.query_params.get("model", "").strip()[:200]
     key_filter = request.query_params.get("key", "").strip().lower()[:200]
@@ -1503,7 +1505,7 @@ async def api_usage(request: Request) -> Response:
                 b["tft_sum"] += tft
                 b["tft_n"] += 1
     rows = [{"key": ak[-4:],
-             "alias": alias_of.get(ak) or ("管理员（master key）" if ak == "litellm_proxy_master_key" else "已删除密钥"),
+             "alias": key_label(ak, alias_of, deleted_of),
              "model": model,
              "total_tokens": a["prompt_tokens"] + a["completion_tokens"] + a["cached_tokens"],
              "avg_ms": round(a["duration_ms_sum"] / a["requests"]) if a["requests"] else 0, **a}
@@ -1551,6 +1553,7 @@ async def api_usage_logs(request: Request) -> Response:
         days = 1.0
     logs, keys = await fetch_logs(), await key_list_full()
     alias_of = {k.get("token"): k.get("key_alias") or "?" for k in keys}
+    deleted_of = await usage_deleted_keys()
 
     def ak_valid(ak: str) -> bool:
         return ak == "litellm_proxy_master_key" or (len(ak) == 64 and all(c in "0123456789abcdef" for c in ak))
@@ -1564,7 +1567,7 @@ async def api_usage_logs(request: Request) -> Response:
         tft = row_tft_ms(r)
         out.append({
             "ts": iso_to_cst(r.get("startTime") or ""),
-            "alias": alias_of.get(ak) or ("管理员（master key）" if ak == "litellm_proxy_master_key" else "已删除密钥"),
+            "alias": key_label(ak, alias_of, deleted_of),
             "key": key_last4(r),
             "model": r.get("model_group") or r.get("model") or "?",
             "call_type": r.get("call_type") or "",
@@ -1770,6 +1773,32 @@ async def usage_aliases() -> dict[str, str]:
     return aliases
 
 
+async def usage_deleted_keys() -> dict[str, str]:
+    """已删除 Key 哈希 → 别名（缓存同 usage_aliases）；查库失败时返回空表，标签退化为「无效密钥」。"""
+    global _usage_deleted_cache
+    exp, cached = _usage_deleted_cache
+    if exp > time.monotonic():
+        return cached
+    try:
+        deleted = await usage_deleted_keys_db()
+    except Exception:
+        deleted = cached
+    _usage_deleted_cache = (time.monotonic() + USAGE_KEY_CACHE_TTL, deleted)
+    return deleted
+
+
+def key_label(ak: str, aliases: dict, deleted: dict) -> str:
+    """用量/明细里一把 Key 的显示名：有效 Key 用别名；master key；真删过的「已删除密钥（别名）」；
+    其余（从未签发过、如公网扫描器撞库用的外部 Key）显示「无效密钥」——不再一律误标成「已删除密钥」。"""
+    if aliases.get(ak):
+        return aliases[ak]
+    if ak == "litellm_proxy_master_key":
+        return "管理员（master key）"
+    if ak in deleted:
+        return f"已删除密钥（{deleted[ak]}）" if deleted[ak] else "已删除密钥"
+    return "无效密钥"
+
+
 async def _usage_key_meta() -> tuple[dict[str, str], dict[str, list[str]]]:
     """(token→分组, 分组→token 列表)。分组在 Key metadata（LiteLLM 建键时写入）。"""
     keys = await key_list_full()
@@ -1859,11 +1888,11 @@ async def api_usage(request: Request) -> Response:
         totals, buckets, rows, errors = await usage_aggregate(start, end, step, filters)
     except Exception as exc:
         return jerr(f"usage database unavailable: {exc}", 502)
-    aliases = await usage_aliases()
+    aliases, deleted = await usage_aliases(), await usage_deleted_keys()
     group_of, _ = await _usage_key_meta()
     base_to_site = await _usage_node_map()
 
-    def alias(k): return aliases.get(k) or ("管理员（master key）" if k == "litellm_proxy_master_key" else "已删除密钥")
+    def alias(k): return key_label(k, aliases, deleted)
     def node_of(base): return base_to_site.get(str(base or ""), "未知节点")
     out, per_key = [], {}
     for r in rows:
@@ -1932,7 +1961,7 @@ async def api_usage_logs(request: Request) -> Response:
             key_suffix=key_suffix, model=model, filters=filters, status=status, q=q,
             range_from=range_from, range_to=range_to)
     except Exception as exc: return jerr(f"usage database unavailable: {exc}", 502)
-    aliases = await usage_aliases()
+    aliases, deleted = await usage_aliases(), await usage_deleted_keys()
     group_of, _ = await _usage_key_meta()
     base_to_site = await _usage_node_map()
     for r in rows:
@@ -1940,7 +1969,7 @@ async def api_usage_logs(request: Request) -> Response:
         node = base_to_site.get(str(r.pop("api_base") or ""), "未知节点")
         endpoint = _ENDPOINT_OF.get(str(r.pop("call_type") or "").lower(), "/v1/other")
         r["ts"]=iso_to_cst(str(r.pop("startTime"))); r["key"]=key_last4({"api_key":ak})
-        r["alias"]=aliases.get(ak) or ("管理员（master key）" if ak=="litellm_proxy_master_key" else "已删除密钥")
+        r["alias"]=key_label(ak, aliases, deleted)
         r["group"]=group_of.get(ak, "default"); r["node"]=node; r["endpoint"]=endpoint
         r["status"]="failure" if r["status"]=="failure" else "ok"
     return JSONResponse({"logs": rows[:2000], "count": len(rows),
