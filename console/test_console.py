@@ -1029,6 +1029,16 @@ def test_mcp_usage_overview_has_ranges_states_refresh_and_stale_protection():
     assert "data-pf-bound=\"1\"" in source
 
 
+def test_context_optimization_wildcard_policy_is_not_shown_as_one_key():
+    """回归（2026-12-16）：策略 keys=["*"] 时概览显示「1 个 Key」、计数显示「已选 0/N」，
+    看起来只有一个 Key 在优化；实际全量 Key 生效。概览与计数都要按通配显示。"""
+    source = (CONSOLE_DIR / "static" / "usage.html").read_text()
+    assert "(wildcard ? '全量 Key' : fmt((policy.keys || []).length) + ' 个 Key')" in source
+    assert "$('ug-opt-all-keys').checked\n        ? '全量 Key 生效（共 ' + a.length + ' 个，单项勾选已停用）'" in source
+    # 切换「全量 Key」时计数随之刷新
+    assert "input.disabled = $('ug-opt-all-keys').checked; }); update(); });" in source
+
+
 def test_usage_filters_refresh_from_full_selected_range():
     """issue #106 用量页：筛选语义在服务端（query 参数），下拉随范围重填、失效选择复位。"""
     source = (CONSOLE_DIR / "static" / "usage.html").read_text()

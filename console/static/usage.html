@@ -588,7 +588,7 @@
     $('ug-optimization-body').innerHTML =
       '<div class="ug-policy-intro"><span class="ug-policy-intro-mark">◈</span><span>工具结果文本压缩默认关闭，选中的 Key 才会进入 canary。图片历史裁剪独立于模式：配置了上限的模型组在图片数超限时由限额守卫对全部 Key 生效，白名单 Key 额外裁到保留张数；请求结构、tool ID、JSON 与代码保持原样。</span></div>' +
       '<div class="ug-policy-overview"><div><div class="ug-policy-overview-title">当前优化策略</div><div class="ug-policy-overview-meta">版本 ' + esc(String(policy.version == null ? '—' : policy.version)) + ' · 更新于 ' + esc(policy.updated_at || '—') + '</div></div>' +
-        '<div class="ug-policy-overview-right"><span class="pf-chip accent">' + esc(mode) + '</span><span class="pf-chip gray">' + fmt((policy.keys || []).length) + ' 个 Key</span>' + (policy.image_guard === false ? '<span class="pf-chip gray">守卫关</span>' : '') + '</div></div>' +
+        '<div class="ug-policy-overview-right"><span class="pf-chip accent">' + esc(mode) + '</span><span class="pf-chip gray">' + (wildcard ? '全量 Key' : fmt((policy.keys || []).length) + ' 个 Key') + '</span>' + (policy.image_guard === false ? '<span class="pf-chip gray">守卫关</span>' : '') + '</div></div>' +
       '<div class="ug-policy-field"><label>优化模式</label><div class="ug-policy-mode-grid">' + modeCards + '</div>' +
         '<div class="ug-policy-help">关闭时请求不重序列化；safe 和 bounded 都执行 never-worse 回退。图片裁剪独立于此开关。</div></div>' +
       '<div class="ug-policy-grid"><div class="ug-policy-field"><label for="ug-opt-max">工具结果上限（bytes）</label><input class="pf-input" id="ug-opt-max" type="number" min="512" max="1048576" step="512"><div class="ug-policy-help">bounded 超过此大小才截断。</div></div>' +
@@ -621,10 +621,12 @@
       var v = visible(), a = all(), selected = a.filter(function (x) { return x.checked; }).length, vs = v.filter(function (x) { return x.checked; }).length;
       var master = $('ug-opt-select-all');
       master.checked = v.length > 0 && vs === v.length; master.indeterminate = vs > 0 && vs < v.length; master.disabled = v.length === 0;
-      $('ug-opt-key-count').textContent = '已选 ' + selected + '/' + a.length + ' · 当前显示 ' + v.length;
+      $('ug-opt-key-count').textContent = $('ug-opt-all-keys').checked
+        ? '全量 Key 生效（共 ' + a.length + ' 个，单项勾选已停用）'
+        : '已选 ' + selected + '/' + a.length + ' · 当前显示 ' + v.length;
     }
     $('ug-opt-search').addEventListener('input', function () { var q = this.value.trim().toLowerCase(); document.querySelectorAll('#ug-opt-key-list .ug-policy-key').forEach(function (row) { row.hidden = !!q && row.textContent.toLowerCase().indexOf(q) < 0; }); update(); });
-    $('ug-opt-all-keys').addEventListener('change', function () { document.querySelectorAll('#ug-opt-key-list input[data-opt-key-hash]').forEach(function (input) { input.disabled = $('ug-opt-all-keys').checked; }); });
+    $('ug-opt-all-keys').addEventListener('change', function () { document.querySelectorAll('#ug-opt-key-list input[data-opt-key-hash]').forEach(function (input) { input.disabled = $('ug-opt-all-keys').checked; }); update(); });
     document.querySelectorAll('#ug-opt-key-list input[data-opt-key-hash]').forEach(function (input) { input.addEventListener('change', update); });
     $('ug-opt-select-all').addEventListener('change', function () { visible().forEach(function (input) { input.checked = $('ug-opt-select-all').checked; }); update(); });
     $('ug-opt-select-visible').addEventListener('click', function () { visible().forEach(function (input) { input.checked = true; }); update(); });
