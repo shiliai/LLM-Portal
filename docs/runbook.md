@@ -272,3 +272,9 @@ cd ~/LLM-Portal/vps && ./deploy.sh    # 幂等升级（compose build + up + 收�
 # Console usage read-only database role
 
 Set `CONSOLE_USAGE_PASSWORD` to `openssl rand -hex 24` in `vps/.env` before deploying. `vps/deploy.sh` rejects a missing or non-hex value, then creates or rotates the `console_usage` role with only `SELECT` on `LiteLLM_SpendLogs`.
+
+### 云端账号
+
+在 `vps/.env` 设置独立随机的 `CLOUD_FORWARD_TOKEN`（例如 `openssl rand -hex 32`），该根密钥只提供给 console；留空时云账号管理与内部转发不可用。console 用 HMAC-SHA256 为每个账号派生内部令牌，写入该账号的 LiteLLM deployment，令牌不能跨账号使用。不要将该值用于用户虚拟 Key。控制台「云端账号」可登记 OpenAI 或 Anthropic 官方 Key，配置模型、分组与各自的直连、HTTP CONNECT 或 SOCKS5 出口，并测试、轮换、禁用或删除。编辑时秘密留空会保留，改用直连明确清除代理；更换代理地址或端口时不会沿用旧认证。官方 Key 与代理认证只以密文保存在 console 数据目录，备份和恢复时须同时保存 `cloud-accounts.db` 与 `keyvault.key`，并限制文件及备份访问权限；丢失密钥文件后必须重新登记账号。
+
+推理仍经 LiteLLM 的用户 Key、模型授权、分组与计量；最后一跳由 console 的 `/internal/cloud/` 路径鉴权后转发到固定官方 HTTPS，拒绝重定向及代理失败回落。此路径仅供容器网络使用，不得通过反向代理发布；根密钥及 LiteLLM 中的账号内部令牌均为敏感凭据，限制对 console 环境变量、LiteLLM 管理面和数据的访问。更换根密钥后原有内部令牌立即失效；逐个禁用再启用账号以重建 deployment，期间相应账号无法推理。分组使用已有路由标签，default 保持全量池语义。上游错误正文不会透传；探测和实际推理使用同一出口。变更路由时若 LiteLLM 操作失败，账号会保留禁用状态，检查 LiteLLM 可用性和 deployment 列表后重新保存；不要手工把官方 Key 填进 LiteLLM 配置。
