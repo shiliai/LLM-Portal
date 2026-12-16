@@ -3858,7 +3858,27 @@ async def console_static(request: Request) -> Response:
     return FileResponse(target, headers={"Cache-Control": "no-store"})
 
 
+try:
+    import native as native_api
+except ModuleNotFoundError:
+    from console import native as native_api
+
+
+import logging
+logging.getLogger("uvicorn.access").addFilter(native_api.NativeAccessLogFilter())
+
+
+async def api_native(request):
+    return await native_api.native(request, sys.modules[__name__])
+
+
+async def api_native_usage(request):
+    return await native_api.usage(request, sys.modules[__name__])
+
+
 api_routes = [
+    Route("/native/v1/{path:path}", api_native, methods=["POST"]),
+    Route("/console/api/native/usage", api_native_usage, methods=["GET"]),
     Route("/internal/cloud/{ident}/v1/{path:path}", internal_cloud, methods=["GET", "POST"]),
     Route("/console/api/cloud", api_cloud_accounts, methods=["GET", "POST"]),
     Route("/console/api/login", api_login, methods=["POST"]),
