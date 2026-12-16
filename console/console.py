@@ -2504,9 +2504,14 @@ def cloud_base(account):
     return f"{CLOUD_BASE}/{account['id']}{suffix}"
 
 
+def cloud_forward_token(ident):
+    """Derive an account-scoped internal credential without exposing its root."""
+    return hmac.new(CLOUD_FORWARD_TOKEN.encode(), b"llm-portal/cloud-forward/v1\0" + ident.encode(), hashlib.sha256).hexdigest()
+
+
 def cloud_dep_params(account, model):
     return {"model": account["provider"] + "/" + model["upstream_model"], "api_base": cloud_base(account),
-            "api_key": "os.environ/CLOUD_FORWARD_TOKEN", "tags": sorted(set(account["groups"]) - {"default"}),
+            "api_key": cloud_forward_token(account["id"]), "tags": sorted(set(account["groups"]) - {"default"}),
             "timeout": 600, "connect_timeout": 10}
 
 
@@ -2554,7 +2559,7 @@ async def cloud_retag(account, groups):
             continue
         src, info = dep.get("litellm_params") or {}, dep.get("model_info") or {}
         params = _dep_params(src, info, model=src.get("model"), api_base=src.get("api_base"), tags=groups)
-        params["api_key"] = "os.environ/CLOUD_FORWARD_TOKEN"
+        params["api_key"] = cloud_forward_token(account["id"])
         code, result = await ll_json("POST", "/model/new", json={"model_name": dep.get("model_name"), "litellm_params": params})
         if code != 200:
             raise RuntimeError("cloud deployment retag failed")
@@ -2633,11 +2638,12 @@ async def api_cloud_accounts(request: Request) -> Response:
 async def internal_cloud(request: Request) -> Response:
     supplied = request.headers.get("authorization", "")
     token = supplied[7:] if supplied.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
-    if not CLOUD_FORWARD_TOKEN or not _str_eq(token, CLOUD_FORWARD_TOKEN):
+    ident = request.path_params["ident"]
+    if not CLOUD_FORWARD_TOKEN or not re.fullmatch(r"[0-9a-f]{32}", ident) or not _str_eq(token, cloud_forward_token(ident)):
         return jerr("unauthorized", 401)
     if not _cloud_store:
         return jerr("unavailable", 503)
-    account = _cloud_store.get(request.path_params["ident"])
+    account = _cloud_store.get(ident)
     if not account or not account["enabled"]:
         return jerr("account unavailable", 404)
     proxy = cloud_proxy_url(account["proxy_type"], account["proxy_host"], account["proxy_port"], account["proxy_username"], account["proxy_password"])
@@ -2907,8 +2913,9 @@ async def api_models_alias(request: Request) -> Response:
                   "tags": dep_tags(d), "allowed_openai_params": PASS_THROUGH_OPENAI_PARAMS,
                   "connect_timeout": src.get("connect_timeout", 5),
                   "timeout": src.get("timeout", 600)}
-        if _cloud_store and any(cloud_owns_dep(a, d) for a in _cloud_store.all()):
-            params["api_key"] = "os.environ/CLOUD_FORWARD_TOKEN"
+        account = next((a for a in _cloud_store.all() if cloud_owns_dep(a, d)), None) if _cloud_store else None
+        if account:
+            params["api_key"] = cloud_forward_token(account["id"])
         for lim in ("rpm", "tpm"):
             if src.get(lim) is not None or info.get(lim) is not None:
                 params[lim] = src.get(lim) or info.get(lim)

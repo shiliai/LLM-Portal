@@ -1898,7 +1898,8 @@ def test_cloud_account_lifecycle_encrypted_and_isolated(console, monkeypatch):
     response = client.post('/console/api/cloud', headers=hdr, json=payload)
     assert response.status_code == 200, response.text
     ident = response.json()['account']['id']
-    assert deployments[0]['litellm_params']['api_key'] == 'os.environ/CLOUD_FORWARD_TOKEN'
+    first_token = deployments[0]['litellm_params']['api_key']
+    assert first_token == console.cloud_forward_token(ident) and first_token != 'internal-fake-token'
     assert deployments[0]['litellm_params']['tags'] == ['lab']
     assert 'fake-official-secret' not in response.text and 'fake-proxy-password' not in response.text
     data = (console.STATE_DIR / 'cloud-accounts.db').read_bytes()
@@ -1924,21 +1925,29 @@ def test_cloud_account_lifecycle_encrypted_and_isolated(console, monkeypatch):
     second_id = second.json()['account']['id']
     assert deployments[-1]['litellm_params']['model'] == 'anthropic/claude-test'
     assert 'fake-anthropic-key' not in str(deployments)
-    forwarded = client.get(f'/internal/cloud/{second_id}/v1/models', headers={'x-api-key': 'internal-fake-token'})
+    second_token = deployments[-1]['litellm_params']['api_key']
+    assert second_token == console.cloud_forward_token(second_id) and second_token != first_token
+    assert client.get(f'/internal/cloud/{second_id}/v1/models', headers={'x-api-key': first_token}).status_code == 401
+    assert client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer ' + second_token}).status_code == 401
+    assert client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer internal-fake-token'}).status_code == 401
+    assert client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer ' + first_token}).status_code == 200
+    forwarded = client.get(f'/internal/cloud/{second_id}/v1/models', headers={'x-api-key': second_token})
     assert forwarded.status_code == 200 and seen[-1][:2] == ('anthropic', 'fake-anthropic-key')
+    assert 'internal-fake-token' not in str(deployments) and first_token not in client.get('/console/api/cloud', headers=hdr).text
     changed_groups = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'groups': ['team']})
     assert changed_groups.status_code == 200
     assert next(d for d in deployments if d['model_name'] == 'gpt-test')['litellm_params']['tags'] == ['team']
-    alias = dict(next(d for d in deployments if d['model_name'] == 'gpt-test'))
-    alias['model_name'], alias['model_info'] = 'alias-test', {'id': 'alias-id'}
-    deployments.append(alias)
+    assert next(d for d in deployments if d['model_name'] == 'gpt-test')['litellm_params']['api_key'] == first_token
+    alias_response = client.post('/console/api/models/alias', headers=hdr, json={'alias': 'alias-test', 'target': 'gpt-test'})
+    assert alias_response.status_code == 200
+    assert next(d for d in deployments if d['model_name'] == 'alias-test')['litellm_params']['api_key'] == first_token
     assert client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'provider': 'anthropic'}).status_code == 400
     moved = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'proxy_host': 'other.local'})
     assert moved.status_code == 200
     assert console._cloud_store.get(ident)['proxy_password'] == ''
     disabled = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'enabled': False})
     assert disabled.status_code == 200 and len(deployments) == 1
-    assert client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer internal-fake-token'}).status_code == 404
+    assert client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer ' + first_token}).status_code == 404
     enabled = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'enabled': True})
     assert enabled.status_code == 200 and len(deployments) == 3
     assert any(d['model_name'] == 'alias-test' for d in deployments)
