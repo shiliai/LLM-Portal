@@ -12,7 +12,7 @@ def _number(value):
         n = Decimal(str(value))
     except (InvalidOperation, ValueError):
         raise ValueError('invalid price') from None
-    if not n.is_finite() or n < 0:
+    if not n.is_finite() or n < 0 or n > 1000000 or n.as_tuple().exponent < -12:
         raise ValueError('invalid price')
     return str(n)
 
@@ -179,11 +179,27 @@ def reserve_cost(price, provider, path, payload):
     uses_cache = 'cache_control' in json.dumps(payload)
     if provider == 'openai' and any(r['cache_read'] is None for r in rates):
         raise ValueError('missing cache read price')
+    if provider == 'anthropic' and uses_cache and any(
+        isinstance(block, dict) and isinstance(block.get('cache_control'), dict)
+        and block['cache_control'].get('ttl') not in (None, '5m')
+        for block in _blocks(payload)
+    ):
+        raise ValueError('unsupported cache duration')
     if provider == 'anthropic' and uses_cache and any(r['cache_write'] is None for r in rates):
         raise ValueError('missing cache write price')
     input_rate = max(Decimal(r[k]) for r in rates for k in ('input','cache_read','cache_write') if r[k] is not None)
     output_rate = max(Decimal(r['output']) for r in rates)
     return _charge({'input': p['context'], 'output': output, 'cache_read': 0, 'cache_write': 0}, {'input': str(input_rate), 'output': str(output_rate)})
+
+
+def _blocks(obj):
+    if isinstance(obj, dict):
+        yield obj
+        for value in obj.values():
+            yield from _blocks(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            yield from _blocks(value)
 
 
 def actual_cost(price, provider, usage):

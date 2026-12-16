@@ -21,7 +21,17 @@
 <button class="pf-btn" type="button" id="proxy-test">保存前测试</button> <button class="pf-btn primary" type="submit" id="proxy-save">保存代理</button> <button class="pf-btn" type="button" id="proxy-cancel">取消</button></form></div>
 <div id="cloud-list-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div>
 <div class="pf-card flush"><div class="pf-card-head"><div class="pf-card-title">云端账号</div><button class="pf-btn primary" id="cloud-new">新增账号</button></div>
-<table class="pf-table"><thead><tr><th>账号</th><th>提供商</th><th>模型</th><th>分组</th><th>出口</th><th>状态</th><th>操作</th></tr></thead><tbody id="cloud-list"></tbody></table></div>
+<div style="overflow:auto"><table class="pf-table"><thead><tr><th>账号</th><th>提供商</th><th>模型</th><th>分组</th><th>出口</th><th>状态</th><th>可用 / 额度</th><th>操作</th></tr></thead><tbody id="cloud-list"></tbody></table></div></div>
+<dialog id="quota" style="width:min(440px,92vw);border:1px solid var(--line);border-radius:8px;background:var(--card,Canvas);color:inherit">
+<form id="quota-form" style="display:grid;gap:14px">
+<strong id="quota-title"></strong><div id="quota-info" style="white-space:pre-line;line-height:1.8"></div>
+<label>初始额度（美元）<input class="pf-input" id="quota-limit" type="number" min="0" max="9000000" step="0.000000001" required></label>
+<label>重置周期（北京时间）<select id="quota-cycle" class="pf-input"><option value="none">不重置</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></label>
+<label id="quota-days"><span id="quota-label"></span><select class="pf-input" id="quota-day"></select></label>
+<label id="quota-hours">重置时间<input class="pf-input" id="quota-time" type="time" required></label>
+<div role="alert" id="quota-error"></div>
+<div><button class="pf-btn primary">保存额度</button> <button type="button" id="quota-reset" class="pf-btn">立即重置</button> <button type="button" class="pf-btn" id="quota-close">取消</button></div>
+</form></dialog>
 <div class="pf-card" id="cloud-editor" hidden><div class="pf-card-head"><div class="pf-card-title">账号设置</div></div>
 <form id="cloud-form"><div class="pf-form-row"><label>账号名</label><input class="pf-input" id="cloud-name" required></div>
 <div class="pf-form-row"><label>提供商</label><select class="pf-input" id="cloud-provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select></div>
@@ -145,7 +155,39 @@
       el('proxy-url').value=''; el('proxy-feedback').hidden=true; el('proxy-test-results').hidden=true;
       el('proxy-test-results').dataset.stale='no'; el('proxy-save').disabled=false; el('proxy-test').disabled=false; clearProxyErrors();
     }
-    function reload() { return Promise.all([window.pfApi('GET', '/cloud').catch(function(e){fail(e); return {accounts:[]};}), window.pfApi('GET', '/cloud/proxies')]).then(function(data){
+    const usd=n=>'$'+(n/1e9).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:9});
+    let target;
+    function schedule(){
+      const cycle=el('quota-cycle').value, weekly=cycle==='weekly', day=el('quota-day');
+      el('quota-hours').hidden=cycle==='none';
+      el('quota-days').hidden=!weekly && cycle!=='monthly';
+      el('quota-label').textContent=weekly?'星期':'日期（短月取月末）';
+      day.replaceChildren();
+      for(let i=1;i<=(weekly?7:31);i++) day.add(new Option(weekly?'星期'+'一二三四五六日'[i-1]:i+' 日',i));
+    }
+    function quota(a){
+      target=a.id;el('quota-title').textContent=a.name+' · 额度设置';
+      el('quota-info').textContent='可用 '+usd(a.available)+'　已消费 '+usd(a.spent)+'\n预留 '+usd(a.reserved)+'　冻结 '+usd(a.frozen)+'\n下次重置：'+(a.next_reset?new Date(a.next_reset*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'无');
+      el('quota-cycle').value=a.cycle;schedule();el('quota-day').value=a.day;
+      el('quota-limit').value=(a.limit/1e9).toFixed(9).replace(/0+$/,'').replace(/\.$/,'');
+      el('quota-time').value=a.time;el('quota-error').textContent='';el('quota').showModal();
+    }
+    el('quota-cycle').onchange=schedule;
+    el('quota-close').onclick=()=>el('quota').close();
+    async function changeQuota(reset){
+      if(reset&&!confirm('确认按已保存的额度开始新周期？旧账单与冻结记录仍会保留。'))return;
+      const form=el('quota-form');
+      if(form.dataset.busy)return;
+      form.dataset.busy='1';
+      try{
+        await window.pfApi('POST','/billing/'+(reset?'reset':'configure'),{id:target,confirm:reset,limit:el('quota-limit').value,cycle:el('quota-cycle').value,time:el('quota-time').value,day:Number(el('quota-day').value)});
+        el('quota').close();await reload();window.pfToast(reset?'已开始新周期':'额度已保存');
+      }catch(e){el('quota-error').textContent=e.error||'保存失败';}
+      finally{delete form.dataset.busy;}
+    }
+    el('quota-form').onsubmit=e=>{e.preventDefault();changeQuota(false);};
+    el('quota-reset').onclick=()=>changeQuota(true);
+    function reload() { return Promise.all([window.pfApi('GET', '/cloud').catch(function(e){fail(e); return {accounts:[]};}), window.pfApi('GET', '/cloud/proxies'),window.pfApi('GET','/billing/accounts')]).then(function(data){
       accounts = data[0].accounts; proxies = data[1].proxies; el('proxy-list').replaceChildren(); el('cloud-list').replaceChildren();
       proxies.forEach(function(p){var row = document.createElement('tr'); cell(row,p.name); cell(row,p.proxy_type); cell(row,p.proxy_host + ':' + p.proxy_port); cell(row,p.enabled ? '启用' : '禁用');
         var td = document.createElement('td'); action(td,'编辑',function(){editProxy(p);});
@@ -155,7 +197,11 @@
         row.appendChild(td); el('proxy-list').appendChild(row);
       });
       accounts.forEach(function(a){var row = document.createElement('tr'); cell(row,a.name); cell(row,a.provider); var summary=document.createElement('td');summary.className='cloud-model-summary';summary.textContent=a.models.length+' 个：'+a.models.slice(0,3).map(function(m){return m.name;}).join('、')+(a.models.length>3 ? ' …' : '');row.appendChild(summary);cell(row,a.groups.join(', ')); cell(row,proxyLabel(a)); cell(row,a.enabled ? '启用' : '禁用');
-        var td = document.createElement('td'); action(td,'编辑',function(){edit(a);});
+        const budget=data[2].data.find(b=>b.id===a.id);
+        cell(row,budget?usd(budget.available)+' / '+usd(budget.limit):'待刷新');
+        var td = document.createElement('td');
+        if(budget) action(td,'额度',()=>quota(budget));
+        action(td,'编辑',function(){edit(a);});
         action(td,'探测',function(){call({id:a.id,action:'probe'}).then(function(r){window.pfToast(r.ok ? '探测成功' : '探测失败（' + r.status + '）');}).catch(fail);});
         action(td,a.enabled ? '禁用' : '启用',function(){call({id:a.id,enabled:!a.enabled}).then(reload).catch(fail);});
         action(td,'删除',function(){if(window.confirm('删除账号 ' + a.name + '？')) call({id:a.id,action:'delete'}).then(reload).catch(fail);}); row.appendChild(td); el('cloud-list').appendChild(row);
