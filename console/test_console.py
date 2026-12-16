@@ -2109,3 +2109,124 @@ def test_cloud_proxy_validation_returns_chinese_field_errors(console, monkeypatc
     duplicate = client.post('/console/api/cloud/proxies', headers=hdr, json=base)
     assert duplicate.status_code == 409 and duplicate.json()['field'] == 'name'
     assert '名称' in duplicate.json()['error']
+
+
+@pytest.mark.parametrize('provider,cursor_param', [('openai', 'after'), ('anthropic', 'after_id')])
+def test_cloud_models_preview_paginates_without_persisting(console, monkeypatch, provider, cursor_param):
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'fake-internal-root')
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    saved = client.post('/console/api/cloud/proxies', headers=hdr, json={
+        'name': 'selected', 'proxy_type': 'http', 'proxy_host': 'proxy.example', 'proxy_port': 8080,
+        'proxy_username': 'fake-proxy-user', 'proxy_password': 'fake-proxy-password'})
+    proxy_id = saved.json()['proxy']['id']
+    requests = []
+    long_id = 'ft:gpt-' + 'x' * 90 + ':org:custom:identifier'
+    first = ['model-' + str(i) for i in range(140)] + [long_id]
+    class FakeClient:
+        def __init__(self, **kwargs):
+            requests.append(('client', kwargs))
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def get(self, url, headers, params):
+            requests.append((url, dict(headers), dict(params)))
+            if cursor_param not in params:
+                return SimpleNamespace(status_code=200, json=lambda: {'data': [{'id': x} for x in first], 'has_more': True, 'last_id': long_id})
+            return SimpleNamespace(status_code=200, json=lambda: {'data': [{'id': long_id}, {'id': 'last-model'}], 'has_more': False})
+    monkeypatch.setattr(console.httpx, 'AsyncClient', FakeClient)
+    before = console._cloud_store.all()
+    response = client.post('/console/api/cloud', headers=hdr, json={'action': 'models_preview', 'provider': provider,
+        'key': 'fake-official-secret', 'proxy_id': proxy_id})
+    assert response.status_code == 200, response.text
+    assert response.json()['models'] == first + ['last-model']
+    assert console._cloud_store.all() == before == []
+    assert 'fake-official-secret' not in response.text and 'fake-proxy-password' not in response.text
+    assert response.headers['cache-control'] == 'no-store'
+    assert requests[0][1]['proxy'] == 'http://fake-proxy-user:fake-proxy-password@proxy.example:8080'
+    assert requests[0][1]['trust_env'] is False and requests[0][1]['follow_redirects'] is False
+    assert requests[1][0] == f'https://api.{provider}.com/v1/models'
+    assert requests[2][2][cursor_param] == long_id
+    if provider == 'openai':
+        assert requests[1][1] == {'Authorization': 'Bearer fake-official-secret'}
+    else:
+        assert requests[1][1] == {'x-api-key': 'fake-official-secret', 'anthropic-version': '2023-06-01'}
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'enabled': False}).status_code == 200
+    count = len(requests)
+    refused = client.post('/console/api/cloud', headers=hdr, json={'action': 'models_preview', 'provider': provider,
+        'key': 'fake-official-secret', 'proxy_id': proxy_id})
+    assert refused.status_code == 400 and len(requests) == count
+
+
+def test_cloud_models_preview_uses_existing_key_and_legacy_exit(console, monkeypatch):
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'fake-internal-root')
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    account = console.cloud_account_input({'name': 'old', 'provider': 'openai', 'key': 'fake-old-key',
+        'models': [{'name': 'alias', 'upstream_model': 'model-1'}], 'proxy_type': 'http',
+        'proxy_host': 'legacy.example', 'proxy_port': 8080, 'proxy_username': 'user', 'proxy_password': 'pass'})
+    console._cloud_store.put(account)
+    seen = []
+    async def fake_fetch(candidate):
+        seen.append((candidate['key'], console.cloud_account_proxy_url(candidate)))
+        return ['model-1', 'model-2']
+    monkeypatch.setattr(console, 'cloud_fetch_models', fake_fetch)
+    response = client.post('/console/api/cloud', headers=hdr, json={'action': 'models_preview', 'id': account['id'], 'key': ''})
+    assert response.status_code == 200 and response.json()['models'] == ['model-1', 'model-2']
+    assert seen == [('fake-old-key', 'http://user:pass@legacy.example:8080')]
+    assert console._cloud_store.get(account['id']) == account
+
+
+@pytest.mark.parametrize('failure', ['auth', 'network', 'loop', 'redirect'])
+def test_cloud_models_preview_fails_without_leaking_or_persisting(console, monkeypatch, failure):
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'fake-internal-root')
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    class FakeClient:
+        def __init__(self, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def get(self, url, headers, params):
+            if failure == 'network': raise console.httpx.ConnectError('fake-official-secret')
+            if failure == 'auth': return SimpleNamespace(status_code=401)
+            if failure == 'redirect': return SimpleNamespace(status_code=302)
+            return SimpleNamespace(status_code=200, json=lambda: {'data': [{'id': 'model-1'}], 'has_more': True, 'last_id': 'model-1'})
+    monkeypatch.setattr(console.httpx, 'AsyncClient', FakeClient)
+    response = client.post('/console/api/cloud', headers=hdr, json={'action': 'models_preview', 'provider': 'anthropic',
+        'key': 'fake-official-secret', 'proxy_id': ''})
+    assert response.status_code == (400 if failure == 'auth' else 502)
+    assert 'fake-official-secret' not in response.text and console._cloud_store.all() == []
+
+
+def test_cloud_models_batch_save_retains_existing_alias(console, monkeypatch):
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'fake-internal-root')
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    deployments, sequence = [], [0]
+    async def fake_ll(method, path, **kwargs):
+        payload = kwargs.get('json') or {}
+        if path == '/model/new':
+            sequence[0] += 1
+            row = {**payload, 'model_info': {'id': str(sequence[0])}}
+            deployments.append(row)
+            return 200, row
+        if path == '/model/delete':
+            deployments[:] = [d for d in deployments if d['model_info']['id'] != payload['id']]
+            return 200, {}
+        if path == '/model/info': return 200, {'data': list(deployments)}
+        return 200, {}
+    monkeypatch.setattr(console, 'll_json', fake_ll)
+    long_id = 'ft:gpt-' + 'x' * 90 + ':org:custom:identifier'
+    models = [{'name': 'model-' + str(i), 'upstream_model': 'model-' + str(i)} for i in range(150)]
+    models += [{'name': long_id, 'upstream_model': long_id}]
+    result = client.post('/console/api/cloud', headers=hdr, json={'name': 'batch', 'provider': 'openai',
+        'key': 'fake-official-secret', 'proxy_id': '', 'models': models})
+    assert result.status_code == 200 and len(deployments) == 151
+    ident = result.json()['account']['id']
+    alias = client.post('/console/api/models/alias', headers=hdr, json={'alias': 'saved-alias', 'target': 'model-0'})
+    assert alias.status_code == 200
+    result = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'models': models + [{'name': 'extra', 'upstream_model': 'extra'}]})
+    assert result.status_code == 200 and len(deployments) == 153
+    assert any(d['model_name'] == 'saved-alias' and d['litellm_params']['model'] == 'openai/model-0' for d in deployments)
+    assert any(d['model_name'] == long_id for d in deployments)

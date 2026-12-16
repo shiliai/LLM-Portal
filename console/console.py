@@ -238,6 +238,8 @@ NAME_RE = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 GROUP_RE = re.compile(r"[a-zA-Z0-9_-]{1,32}")
 # 模型名/上游 model id 允许点号（qwen3.8-27b 一类版本号命名，站点名仍用 NAME_RE）
 MODEL_RE = re.compile(r"[a-zA-Z0-9_.-]{1,64}")
+# Official model IDs can contain fine-tune separators and exceed site name limits.
+CLOUD_MODEL_RE = re.compile(r"[a-zA-Z0-9_.:/+\-]{1,256}")
 
 
 # ---------------------------------------------------------------- 基础设施
@@ -2492,7 +2494,7 @@ def cloud_account_input(body, old=None):
         raise ValueError("invalid name or provider")
     if old and provider != old["provider"]:
         raise ValueError("provider cannot be changed")
-    if not isinstance(models, list) or not models or len(models) > 100 or any(not isinstance(m, dict) or not MODEL_RE.fullmatch(m.get("name") or "") or not MODEL_RE.fullmatch(m.get("upstream_model") or "") for m in models):
+    if not isinstance(models, list) or not models or len(models) > 5000 or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not CLOUD_MODEL_RE.fullmatch(m["name"]) or not isinstance(m.get("upstream_model"), str) or not CLOUD_MODEL_RE.fullmatch(m["upstream_model"]) for m in models):
         raise ValueError("invalid models")
     if len({(m["name"], m["upstream_model"]) for m in models}) != len(models):
         raise ValueError("duplicate models")
@@ -2533,6 +2535,61 @@ def cloud_account_input(body, old=None):
             "models": [{"name": m["name"], "upstream_model": m["upstream_model"]} for m in models],
             "groups": sorted(set(groups)), "enabled": enabled, "key": key, "proxy_type": kind,
             "proxy_host": host, "proxy_port": port, "proxy_username": username, "proxy_password": password}
+
+
+class CloudModelsError(Exception):
+    def __init__(self, message, status=502):
+        self.message, self.status = message, status
+
+
+async def cloud_fetch_models(account):
+    """Fetch official models through this account's selected exit without persisting it."""
+    try:
+        proxy = cloud_account_proxy_url(account)
+    except (ValueError, KeyError, TypeError):
+        raise CloudModelsError("所选代理不可用，请检查代理设置。", 503) from None
+    provider, key = account["provider"], account["key"]
+    target = {"openai": "https://api.openai.com/v1/models", "anthropic": "https://api.anthropic.com/v1/models"}[provider]
+    headers = {"Authorization": "Bearer " + key} if provider == "openai" else {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    cursor_key = "after" if provider == "openai" else "after_id"
+    params = {"limit": 1000} if provider == "anthropic" else {}
+    models, seen, cursors = [], set(), set()
+    try:
+        async with httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False, timeout=20) as client:
+            for _ in range(100):
+                response = await client.get(target, headers=headers, params=params)
+                if response.status_code in (401, 403):
+                    raise CloudModelsError("官方接口拒绝访问，请检查 Key 和账号权限。", 400)
+                if response.status_code != 200:
+                    raise CloudModelsError("官方模型列表请求失败（HTTP %s）。" % response.status_code)
+                try:
+                    page = response.json()
+                except (ValueError, TypeError):
+                    raise CloudModelsError("官方模型列表响应格式无效。") from None
+                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                    raise CloudModelsError("官方模型列表响应格式无效。")
+                for row in page["data"]:
+                    ident = row.get("id") if isinstance(row, dict) else None
+                    if not isinstance(ident, str) or not CLOUD_MODEL_RE.fullmatch(ident) or (len(key) >= 8 and key in ident):
+                        raise CloudModelsError("官方模型列表包含无法使用的模型 ID。")
+                    if ident not in seen:
+                        seen.add(ident)
+                        models.append(ident)
+                        if len(models) > 5000:
+                            raise CloudModelsError("模型数量超过上限，请联系管理员。")
+                more = page.get("has_more", False)
+                if not isinstance(more, bool):
+                    raise CloudModelsError("官方模型列表分页格式无效。")
+                if not more:
+                    return models
+                cursor = page.get("last_id") or (page["data"][-1].get("id") if page["data"] and isinstance(page["data"][-1], dict) else None)
+                if not isinstance(cursor, str) or not CLOUD_MODEL_RE.fullmatch(cursor) or cursor in cursors or (len(key) >= 8 and key in cursor):
+                    raise CloudModelsError("官方模型列表分页无效。")
+                cursors.add(cursor)
+                params = {**params, cursor_key: cursor}
+    except (httpx.HTTPError, ValueError, ImportError):
+        raise CloudModelsError("无法连接官方接口，请检查网络和代理。") from None
+    raise CloudModelsError("官方模型列表分页过多，请稍后重试。")
 
 
 def cloud_proxy_public(proxy):
@@ -2734,11 +2791,25 @@ async def api_cloud_accounts(request: Request) -> Response:
         return JSONResponse({"accounts": [cloud_public(a) for a in _cloud_store.all()]})
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return jerr("账号请求无效。", 400)
         ident = body.get("id", "")
         old = _cloud_store.get(ident) if ident else None
         if ident and not old:
             return jerr("unknown cloud account", 404)
         action = body.get("action", "save")
+        if action == "models_preview":
+            try:
+                candidate = {**body, "name": old["name"] if old else "preview",
+                             "models": [{"name": "preview", "upstream_model": "preview"}]}
+                account = cloud_account_input(candidate, old)
+            except (ValueError, TypeError, KeyError):
+                return jerr("请检查提供商、Key 和所选代理。", 400)
+            try:
+                models = await cloud_fetch_models(account)
+            except CloudModelsError as exc:
+                return jerr(exc.message, exc.status)
+            return JSONResponse({"models": models}, headers={"Cache-Control": "no-store"})
         if action == "probe":
             if not old:
                 return jerr("unknown cloud account", 404)
