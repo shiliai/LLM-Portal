@@ -1955,3 +1955,105 @@ def test_cloud_account_lifecycle_encrypted_and_isolated(console, monkeypatch):
     assert deleted.status_code == 200 and len(deployments) == 1 and console._cloud_store.get(ident) is None
     assert client.post('/console/api/cloud', headers=hdr, json={'id': second_id, 'action': 'delete'}).status_code == 200
     assert not deployments
+
+
+def test_cloud_named_proxies_are_shared_dynamic_and_fail_closed(console, monkeypatch):
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'fake-forward-root')
+    deployments = []
+    async def fake_ll(method, path, **kwargs):
+        body = kwargs.get('json') or {}
+        if path == '/model/new':
+            row = {**body, 'model_info': {'id': str(len(deployments) + 1)}}
+            deployments.append(row)
+            return 200, row
+        if path == '/model/info':
+            return 200, {'data': list(deployments)}
+        if path == '/model/delete':
+            deployments[:] = [d for d in deployments if d['model_info']['id'] != body['id']]
+        return 200, {}
+    monkeypatch.setattr(console, 'll_json', fake_ll)
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    proxy = client.post('/console/api/cloud/proxies', headers=hdr, json={
+        'name': 'shared-proxy', 'proxy_type': 'http', 'proxy_host': 'proxy.local',
+        'proxy_port': 8080, 'proxy_username': 'fake-user', 'proxy_password': 'fake-password'})
+    assert proxy.status_code == 200
+    proxy_id = proxy.json()['proxy']['id']
+    assert 'fake-user' not in proxy.text and 'fake-password' not in proxy.text
+    assert b'fake-password' not in (console.STATE_DIR / 'cloud-proxies.db').read_bytes()
+    assert 'fake-user' not in client.get('/console/api/cloud/proxies', headers=hdr).text
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'name': 'renamed'}).status_code == 200
+    assert console._cloud_proxy_store.get(proxy_id)['proxy_password'] == 'fake-password'
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'clear_auth': True}).status_code == 200
+    assert console._cloud_proxy_store.get(proxy_id)['proxy_password'] == ''
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'proxy_username': 'fake-user', 'proxy_password': 'fake-password'}).status_code == 200
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'name': 'renamed', 'proxy_type': 'http', 'proxy_host': 'p', 'proxy_port': 1}).status_code == 409
+    ids = []
+    for provider in ('openai', 'anthropic'):
+        res = client.post('/console/api/cloud', headers=hdr, json={'name': provider, 'provider': provider,
+            'key': 'fake-key-' + provider, 'models': [{'name': provider + '-model', 'upstream_model': 'model'}],
+            'proxy_id': proxy_id})
+        assert res.status_code == 200, res.text
+        ids.append(res.json()['account']['id'])
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'action': 'delete'}).status_code == 409
+    seen = []
+    async def fake_forward(account, method, path, query, headers, body):
+        seen.append((account.provider, account.proxy_url))
+        return console.JSONResponse({'ok': True})
+    monkeypatch.setattr(console, 'cloud_forward', fake_forward)
+    for ident in ids:
+        result = client.get(f'/internal/cloud/{ident}/v1/models', headers={'Authorization': 'Bearer ' + console.cloud_forward_token(ident)})
+        assert result.status_code == 200
+    assert seen == [('openai', 'http://fake-user:fake-password@proxy.local:8080'), ('anthropic', 'http://fake-user:fake-password@proxy.local:8080')]
+    update = client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'proxy_type': 'socks5', 'proxy_host': 'new.local', 'proxy_port': 1080})
+    assert update.status_code == 200
+    for ident in ids:
+        result = client.post('/console/api/cloud', headers=hdr, json={'id': ident, 'action': 'probe'})
+        assert result.status_code == 200 and result.json()['ok']
+    assert seen[-2:] == [('openai', 'socks5://new.local:1080'), ('anthropic', 'socks5://new.local:1080')]
+    assert console._cloud_proxy_store.get(proxy_id)['proxy_password'] == ''
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'enabled': False}).status_code == 200
+    before = len(seen)
+    assert client.post('/console/api/cloud', headers=hdr, json={'id': ids[0], 'action': 'probe'}).status_code == 503
+    assert client.get(f'/internal/cloud/{ids[1]}/v1/models', headers={'x-api-key': console.cloud_forward_token(ids[1])}).status_code == 503
+    assert len(seen) == before
+    invalid = client.post('/console/api/cloud', headers=hdr, json={'name': 'invalid', 'provider': 'openai', 'key': 'fake', 'models': [{'name': 'm', 'upstream_model': 'm'}], 'proxy_id': proxy_id})
+    assert invalid.status_code == 400
+    assert client.post('/console/api/cloud', headers=hdr, json={'id': ids[0], 'proxy_id': ''}).status_code == 200
+    assert console.cloud_account_proxy_url(console._cloud_store.get(ids[0])) is None
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': proxy_id, 'action': 'delete'}).status_code == 409
+    assert client.post('/console/api/cloud', headers=hdr, json={'id': ids[0], 'proxy_id': None}).status_code == 400
+    console._cloud_proxy_store.delete(proxy_id)
+    assert client.get(f'/internal/cloud/{ids[1]}/v1/models', headers={'Authorization': 'Bearer ' + console.cloud_forward_token(ids[1])}).status_code == 503
+    assert len(seen) == before
+    assert client.post('/console/api/cloud', headers=hdr, json={'id': ids[1], 'proxy_id': ''}).status_code == 200
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'name': 'disposable', 'proxy_type': 'http', 'proxy_host': 'fake', 'proxy_port': 123}).status_code == 200
+    disposable = next(p['id'] for p in client.get('/console/api/cloud/proxies', headers=hdr).json()['proxies'] if p['name'] == 'disposable')
+    assert client.post('/console/api/cloud/proxies', headers=hdr, json={'id': disposable, 'action': 'delete'}).status_code == 200
+
+
+def test_cloud_proxy_probe_uses_fixed_tls_targets_without_api_keys(console, monkeypatch):
+    seen = []
+    class FakeClient:
+        def __init__(self, **kwargs):
+            seen.append(kwargs)
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+        async def get(self, url, headers):
+            seen.append((url, headers))
+            return SimpleNamespace(status_code=401 if 'openai' in url else 403)
+    monkeypatch.setattr(console.httpx, 'AsyncClient', FakeClient)
+    result = asyncio.run(console.cloud_probe_proxy({'proxy_type': 'http', 'proxy_host': 'fake.local', 'proxy_port': 8080,
+                                                    'proxy_username': 'fake-user', 'proxy_password': 'fake-password'}))
+    assert result == [{'provider': 'openai', 'reachable': True, 'status': 401, 'auth_required': True}, {'provider': 'anthropic', 'reachable': True, 'status': 403, 'auth_required': False}]
+    assert all(row['proxy'] == 'http://fake-user:fake-password@fake.local:8080' and row['trust_env'] is False and row['follow_redirects'] is False for row in seen if isinstance(row, dict))
+    requests = [row for row in seen if isinstance(row, tuple)]
+    assert requests == [('https://api.openai.com/v1/models', {}), ('https://api.anthropic.com/v1/models', {'anthropic-version': '2023-06-01'})]
+    async def fail_request(self, url, headers):
+        raise console.httpx.ConnectError('fake proxy credentials must not escape')
+    monkeypatch.setattr(FakeClient, 'get', fail_request)
+    failed = asyncio.run(console.cloud_probe_proxy({'proxy_type': 'http', 'proxy_host': 'fake.local', 'proxy_port': 8080,
+                                                    'proxy_username': 'fake-user', 'proxy_password': 'fake-password'}))
+    assert all(not r['reachable'] and r['status'] is None and not r['auth_required'] for r in failed)
