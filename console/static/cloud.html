@@ -1,17 +1,21 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>云端账号 · 远程模型网关</title><link rel="stylesheet" href="assets/portal.css"></head>
+<title>云端账号 · 远程模型网关</title><link rel="stylesheet" href="assets/portal.css">
+<style>#proxy-feedback[hidden], #proxy-test-results[hidden], #proxy-list-feedback[hidden] { display: none !important; }</style></head>
 <body data-page="cloud"><template id="page">
-<div class="pf-page-head"><div class="pf-desc">先保存并测试代理，再为 OpenAI 或 Anthropic 账号选择出口。多个账号可以共享代理。</div></div>
+<div class="pf-page-head"><div class="pf-desc">先配置并测试代理，再为 OpenAI 或 Anthropic 账号选择出口。多个账号可以共享代理。</div></div>
+<div id="proxy-list-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div>
 <div class="pf-card flush"><div class="pf-card-head"><div class="pf-card-title">代理</div><button class="pf-btn primary" id="proxy-new">新增代理</button></div>
 <table class="pf-table"><thead><tr><th>名称</th><th>类型</th><th>地址</th><th>状态</th><th>操作</th></tr></thead><tbody id="proxy-list"></tbody></table></div>
-<div class="pf-card" id="proxy-editor" hidden><div class="pf-card-head"><div class="pf-card-title">代理设置</div></div><form id="proxy-form">
-<div class="pf-form-row"><label>名称</label><input class="pf-input" id="proxy-name" required></div>
-<div class="pf-form-row"><label>类型</label><select class="pf-input" id="proxy-type"><option value="http">HTTP CONNECT</option><option value="socks5">SOCKS5</option></select></div>
-<div class="pf-form-row"><label>主机与端口</label><div><input class="pf-input" id="proxy-host" required placeholder="主机名或 IPv4"><input class="pf-input" id="proxy-port" type="number" min="1" max="65535" required placeholder="端口"></div></div>
-<div class="pf-form-row"><label>认证（可选）</label><div><input class="pf-input" id="proxy-user" placeholder="用户名" autocomplete="off"><input class="pf-input" id="proxy-password" type="password" placeholder="密码" autocomplete="new-password"><div class="pf-desc">编辑时留空保留认证；更换代理地址或用户名时请重新填写密码。</div><label><input type="checkbox" id="proxy-clear"> 清除代理认证</label></div></div>
+<div class="pf-card" id="proxy-editor" hidden><div class="pf-card-head"><div class="pf-card-title">代理设置</div></div><form id="proxy-form" novalidate>
+<div class="pf-form-row"><label for="proxy-url">代理 URL</label><div><input class="pf-input" id="proxy-url" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 socks5://用户:密码@主机:端口"><div class="pf-desc">粘贴后自动填写下方字段；密码保持隐藏。也可以直接在主机栏粘贴 URL。</div><div id="proxy-error-url" style="color:var(--red)" role="alert"></div></div></div>
+<div class="pf-form-row"><label for="proxy-name">名称</label><div><input class="pf-input" id="proxy-name" required><div id="proxy-error-name" style="color:var(--red)" role="alert"></div></div></div>
+<div class="pf-form-row"><label for="proxy-type">类型</label><div><select class="pf-input" id="proxy-type"><option value="http">HTTP CONNECT</option><option value="socks5">SOCKS5</option></select><div id="proxy-error-proxy_type" style="color:var(--red)" role="alert"></div></div></div>
+<div class="pf-form-row"><label for="proxy-host">主机与端口</label><div><input class="pf-input" id="proxy-host" required placeholder="主机名或 IPv4，或粘贴代理 URL"><div id="proxy-error-proxy_host" style="color:var(--red)" role="alert"></div><input class="pf-input" id="proxy-port" type="number" min="1" max="65535" required placeholder="端口"><div id="proxy-error-proxy_port" style="color:var(--red)" role="alert"></div></div></div>
+<div class="pf-form-row"><label for="proxy-user">认证（可选）</label><div><input class="pf-input" id="proxy-user" placeholder="用户名" autocomplete="off"><div id="proxy-error-proxy_username" style="color:var(--red)" role="alert"></div><input class="pf-input" id="proxy-password" type="password" placeholder="密码" autocomplete="new-password"><div id="proxy-error-proxy_password" style="color:var(--red)" role="alert"></div><div class="pf-desc">编辑时留空保留认证；更换代理地址或用户名时请重新填写密码。</div><label><input type="checkbox" id="proxy-clear"> 清除代理认证</label></div></div>
 <div class="pf-form-row"><label>状态</label><label><input type="checkbox" id="proxy-enabled" checked> 启用</label></div>
-<button class="pf-btn primary" type="submit">保存代理</button> <button class="pf-btn" type="button" id="proxy-cancel">取消</button></form></div>
+<div id="proxy-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div><div id="proxy-test-results" class="pf-banner" role="status" aria-live="polite" hidden></div>
+<button class="pf-btn" type="button" id="proxy-test">保存前测试</button> <button class="pf-btn primary" type="submit" id="proxy-save">保存代理</button> <button class="pf-btn" type="button" id="proxy-cancel">取消</button></form></div>
 <div class="pf-card flush"><div class="pf-card-head"><div class="pf-card-title">云端账号</div><button class="pf-btn primary" id="cloud-new">新增账号</button></div>
 <table class="pf-table"><thead><tr><th>账号</th><th>提供商</th><th>模型</th><th>分组</th><th>出口</th><th>状态</th><th>操作</th></tr></thead><tbody id="cloud-list"></tbody></table></div>
 <div class="pf-card" id="cloud-editor" hidden><div class="pf-card-head"><div class="pf-card-title">账号设置</div></div>
@@ -27,13 +31,62 @@
 (function () {
   'use strict';
   window.pfReady.then(function () {
-    var accounts = [], proxies = [], editing = null, editingProxy = null;
+    var accounts = [], proxies = [], editing = null, editingProxy = null, replaceProxyAuth = false, proxyUrlInvalid = false, proxyRevision = 0, proxyGeneration = 0;
     function el(id) { return document.getElementById(id); }
     function cell(row, value) { var td = document.createElement('td'); td.textContent = value; row.appendChild(td); }
     function action(row, label, fn) { var b = document.createElement('button'); b.className = 'pf-btn'; b.textContent = label; b.type = 'button'; b.addEventListener('click', fn); row.appendChild(b); }
     function fail(e) { window.pfErr(e.error || '操作失败'); }
     function call(body) { return window.pfApi('POST', '/cloud', body); }
-    function proxyCall(body) { return window.pfApi('POST', '/cloud/proxies', body); }
+    async function proxyCall(body) {
+      var r = await fetch('/console/api/cloud/proxies', {method:'POST', headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'}, body:JSON.stringify(body)});
+      var data = {}; try { data = await r.json(); } catch (_) { /* show a generic error */ }
+      if (!r.ok) throw {status:r.status, error:data.error || '代理操作失败，请稍后重试。', field:data.field};
+      return data;
+    }
+    var proxyFields = ['url','name','proxy_type','proxy_host','proxy_port','proxy_username','proxy_password'];
+    function proxyError(field, message) {
+      var target = el('proxy-error-' + field);
+      if (target) target.textContent = message;
+    }
+    function clearProxyErrors() { proxyFields.forEach(function(field){proxyError(field, '');}); }
+    function proxyFeedback(message, error) { var node=el('proxy-feedback'); node.hidden=false; node.textContent=message; node.style.color=error ? 'var(--red)' : ''; }
+    function showProxyError(error) {
+      if (error.field) proxyError(error.field, error.error);
+      proxyFeedback(error.error || '代理操作失败，请稍后重试。', true);
+    }
+    function markProxyChanged() {
+      proxyRevision++;
+      var result=el('proxy-test-results');
+      if (!result.hidden && result.dataset.stale !== 'yes') { result.textContent += '（配置已更改，请重新测试）'; result.dataset.stale='yes'; }
+    }
+    function fillProxyUrl(raw) {
+      try {
+        var text=raw.trim(), match=/^(socks5|http):\/\/([^/?#]+)\/?$/i.exec(text);
+        if (!match) throw new Error();
+        var authority=match[2], hostPart=authority.slice(authority.lastIndexOf('@')+1), hostMatch=/^([^:\[\]]+):(\d+)$/.exec(hostPart);
+        if (!hostMatch || Number(hostMatch[2]) < 1 || Number(hostMatch[2]) > 65535) throw new Error();
+        var parsed=new URL(text), username=decodeURIComponent(parsed.username), password=decodeURIComponent(parsed.password);
+        if (!parsed.hostname || (password && !username)) throw new Error();
+        el('proxy-type').value=match[1].toLowerCase(); el('proxy-host').value=parsed.hostname; el('proxy-port').value=hostMatch[2];
+        el('proxy-user').value=username; el('proxy-password').value=password; el('proxy-clear').checked=false;
+        el('proxy-url').value=text; replaceProxyAuth=true;
+        if (!el('proxy-name').value.trim()) el('proxy-name').value=(parsed.hostname + '-' + hostMatch[2]).slice(0,64);
+        proxyUrlInvalid=false; clearProxyErrors(); el('proxy-feedback').hidden=true; markProxyChanged(); return true;
+      } catch (_) { proxyUrlInvalid=true; markProxyChanged(); proxyError('url','请输入完整的 HTTP 或 SOCKS5 URL，包含有效主机和端口；用户名、密码中的特殊字符请使用 URL 编码。'); proxyFeedback('代理 URL 格式无效，请检查后重试。',true); return false; }
+    }
+    function proxyBody() { return {id:editingProxy ? editingProxy.id : '', name:el('proxy-name').value.trim(),proxy_type:el('proxy-type').value,proxy_host:el('proxy-host').value.trim(),proxy_port:Number(el('proxy-port').value),proxy_username:el('proxy-user').value,proxy_password:el('proxy-password').value,clear_auth:el('proxy-clear').checked,replace_auth:replaceProxyAuth,enabled:el('proxy-enabled').checked}; }
+    function validProxy(body, requireName) {
+      clearProxyErrors(); var valid=true;
+      function error(field,message){proxyError(field,message);valid=false;}
+      if (proxyUrlInvalid) error('url','代理 URL 格式无效，请修正或清空后重试。');
+      if (requireName && (!body.name || Array.from(body.name).length>64)) error('name','请填写 1 至 64 个字符的代理名称。');
+      if (body.proxy_host.indexOf(':') >= 0) error('proxy_host','主机中不能包含冒号或端口，请把端口单独填在端口栏。');
+      else if (!body.proxy_host || /[\s\\\/@?#\[\]]/.test(body.proxy_host)) error('proxy_host','请填写有效的主机名或 IPv4 地址。');
+      if (!Number.isInteger(body.proxy_port) || body.proxy_port<1 || body.proxy_port>65535) error('proxy_port','端口须为 1 至 65535 的整数。');
+      if (body.proxy_password && !body.proxy_username && !editingProxy && !body.clear_auth) error('proxy_password','填写代理密码时必须填写用户名。');
+      if (!valid) proxyFeedback('请检查标红的字段。',true); else el('proxy-feedback').hidden=true;
+      return valid;
+    }
     function proxyLabel(a) {
       if (a.proxy_id) { var p = proxies.find(function(x){return x.id === a.proxy_id;}); return p ? p.name + (p.enabled ? '' : '（已禁用）') : '代理不可用'; }
       return a.proxy_id === '' || a.proxy_type === 'direct' ? '直连' : '原账号代理（' + a.proxy_type + '）';
@@ -52,10 +105,12 @@
       select.value = a ? (a.proxy_id == null ? (a.proxy_type === 'direct' ? '' : 'legacy') : a.proxy_id) : '';
     }
     function editProxy(p) {
-      editingProxy = p || null; el('proxy-editor').hidden = false; el('proxy-form').reset();
+      proxyGeneration++; proxyRevision=0; replaceProxyAuth=false; proxyUrlInvalid=false; editingProxy = p || null; el('proxy-editor').hidden = false; el('proxy-form').reset();
       el('proxy-name').value = p ? p.name : ''; el('proxy-type').value = p ? p.proxy_type : 'http';
       el('proxy-host').value = p ? p.proxy_host : ''; el('proxy-port').value = p ? p.proxy_port : '';
       el('proxy-enabled').checked = p ? p.enabled : true; el('proxy-user').value = ''; el('proxy-password').value = ''; el('proxy-clear').checked = false;
+      el('proxy-url').value=''; el('proxy-feedback').hidden=true; el('proxy-test-results').hidden=true;
+      el('proxy-test-results').dataset.stale='no'; el('proxy-save').disabled=false; el('proxy-test').disabled=false; clearProxyErrors();
     }
     function reload() { return Promise.all([window.pfApi('GET', '/cloud').catch(function(e){fail(e); return {accounts:[]};}), window.pfApi('GET', '/cloud/proxies')]).then(function(data){
       accounts = data[0].accounts; proxies = data[1].proxies; el('proxy-list').replaceChildren(); el('cloud-list').replaceChildren();
@@ -73,9 +128,35 @@
         action(td,'删除',function(){if(window.confirm('删除账号 ' + a.name + '？')) call({id:a.id,action:'delete'}).then(reload).catch(fail);}); row.appendChild(td); el('cloud-list').appendChild(row);
       });
     }).catch(fail); }
-    el('proxy-new').addEventListener('click',function(){editProxy(null);}); el('proxy-cancel').addEventListener('click',function(){el('proxy-editor').hidden=true;});
-    el('proxy-form').addEventListener('submit',function(e){e.preventDefault(); var body={id:editingProxy ? editingProxy.id : '', name:el('proxy-name').value.trim(),proxy_type:el('proxy-type').value,proxy_host:el('proxy-host').value.trim(),proxy_port:Number(el('proxy-port').value),proxy_username:el('proxy-user').value,proxy_password:el('proxy-password').value,clear_auth:el('proxy-clear').checked,enabled:el('proxy-enabled').checked};
-      proxyCall(body).then(function(){el('proxy-editor').hidden=true; return reload();}).catch(fail);
+    el('proxy-new').addEventListener('click',function(){editProxy(null);});
+    el('proxy-cancel').addEventListener('click',function(){proxyGeneration++; el('proxy-url').value=''; el('proxy-password').value=''; el('proxy-editor').hidden=true;});
+    ['proxy-url','proxy-host'].forEach(function(id){el(id).addEventListener('paste',function(e){
+      var text=e.clipboardData && e.clipboardData.getData('text');
+      if (text && (id === 'proxy-url' || text.indexOf('://') >= 0)) { e.preventDefault(); el('proxy-url').value=text; fillProxyUrl(text); }
+    });});
+    el('proxy-url').addEventListener('change',function(){if(this.value.trim()) fillProxyUrl(this.value);});
+    el('proxy-url').addEventListener('input',function(){proxyUrlInvalid=!!this.value.trim(); markProxyChanged(); if(!proxyUrlInvalid) proxyError('url','');});
+    ['proxy-name','proxy-type','proxy-host','proxy-port','proxy-user','proxy-password','proxy-clear','proxy-enabled'].forEach(function(id){el(id).addEventListener('input',markProxyChanged); el(id).addEventListener('change',markProxyChanged);});
+    el('proxy-port').addEventListener('change',function(){if(!el('proxy-name').value.trim() && el('proxy-host').value.trim() && this.value) el('proxy-name').value=(el('proxy-host').value.trim()+'-'+this.value).slice(0,64);});
+    el('proxy-test').addEventListener('click',async function(){
+      var body=proxyBody(); if(!validProxy(body,false)) return;
+      var generation=proxyGeneration, revision=proxyRevision, result=el('proxy-test-results'); body.action='probe_preview';
+      result.hidden=false; result.dataset.stale='no'; result.textContent='正在测试 OpenAI 和 Anthropic 的 TLS 连接…'; this.disabled=true;
+      try { var reply=await proxyCall(body); if(generation!==proxyGeneration) return;
+        result.textContent=reply.results.map(function(x){return x.provider+'：'+(x.reachable ? 'TLS 可达，HTTP '+x.status+'（未提供 Key，未验证账号鉴权）' : '连接失败');}).join('；');
+        if(revision!==proxyRevision) {result.textContent+='（配置已更改，请重新测试）'; result.dataset.stale='yes';}
+      } catch(err) {if(generation===proxyGeneration) {result.textContent='测试未完成，请检查填写内容后重试。'; showProxyError(err);}}
+      finally {if(generation===proxyGeneration) el('proxy-test').disabled=false;}
+    });
+    el('proxy-form').addEventListener('submit',async function(e){e.preventDefault(); el('proxy-list-feedback').hidden=true; var body=proxyBody(); if(!validProxy(body,true)) return;
+      var generation=proxyGeneration, revision=proxyRevision; el('proxy-save').disabled=true;
+      try {var saved=await proxyCall(body); if(generation!==proxyGeneration) return;
+        editingProxy=saved.proxy; var msg='代理「'+saved.proxy.name+'」已保存。'; var notice=el('proxy-list-feedback'); notice.textContent=msg; notice.hidden=false;
+        if(revision===proxyRevision) {el('proxy-url').value=''; el('proxy-password').value=''; el('proxy-user').value=''; el('proxy-clear').checked=false; replaceProxyAuth=false; proxyFeedback(msg,false);}
+        else proxyFeedback(msg+' 当前表单已更改，请再次保存。',false);
+        await reload();
+      } catch(err) {if(generation===proxyGeneration) showProxyError(err);}
+      finally {if(generation===proxyGeneration) el('proxy-save').disabled=false;}
     });
     el('cloud-new').addEventListener('click',function(){edit(null);}); el('cloud-cancel').addEventListener('click',function(){el('cloud-editor').hidden=true;});
     el('cloud-form').addEventListener('submit',function(e){e.preventDefault();

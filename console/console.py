@@ -2539,6 +2539,12 @@ def cloud_proxy_public(proxy):
     return {k: proxy[k] for k in ("id", "name", "proxy_type", "proxy_host", "proxy_port", "enabled")}
 
 
+class CloudProxyInputError(ValueError):
+    def __init__(self, field, message):
+        self.field = field
+        super().__init__(message)
+
+
 def cloud_proxy_input(body, old=None):
     old = old or {}
     name = body.get("name", old.get("name", ""))
@@ -2547,12 +2553,28 @@ def cloud_proxy_input(body, old=None):
     port = body.get("proxy_port", old.get("proxy_port", 0))
     enabled = body.get("enabled", old.get("enabled", True))
     clear = body.get("clear_auth", False)
-    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or kind not in ("http", "socks5") or not isinstance(enabled, bool) or not isinstance(clear, bool):
-        raise ValueError("invalid proxy")
+    replace_auth = body.get("replace_auth", False)
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 64 or not name.isprintable():
+        raise CloudProxyInputError("name", "名称须为 1 至 64 个可显示字符。")
+    name = name.strip()
+    if kind not in ("http", "socks5"):
+        raise CloudProxyInputError("proxy_type", "请选择 HTTP CONNECT 或 SOCKS5。")
+    if isinstance(host, str) and ":" in host:
+        raise CloudProxyInputError("proxy_host", "主机中不能包含冒号或端口，请把端口单独填在端口栏。")
+    if not isinstance(host, str) or not host or any(c in host for c in "/\\@?#[]") or any(ord(c) <= 32 or ord(c) == 127 for c in host):
+        raise CloudProxyInputError("proxy_host", "请填写有效的主机名或 IPv4 地址。")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise CloudProxyInputError("proxy_port", "端口须为 1 至 65535 的整数。")
+    if not isinstance(enabled, bool) or not isinstance(clear, bool) or not isinstance(replace_auth, bool):
+        raise CloudProxyInputError("enabled", "代理状态无效。")
     same = (kind, host, port) == (old.get("proxy_type"), old.get("proxy_host"), old.get("proxy_port"))
-    username = "" if clear else (body.get("proxy_username") or (old.get("proxy_username", "") if same else ""))
+    username = "" if clear else (body.get("proxy_username") or (old.get("proxy_username", "") if same and not replace_auth else ""))
     same_user = same and username == old.get("proxy_username", "")
-    password = "" if clear else (body.get("proxy_password") or (old.get("proxy_password", "") if same_user else ""))
+    password = "" if clear else (body.get("proxy_password") or (old.get("proxy_password", "") if same_user and not replace_auth else ""))
+    if not isinstance(username, str):
+        raise CloudProxyInputError("proxy_username", "代理用户名格式无效。")
+    if not isinstance(password, str) or (password and not username):
+        raise CloudProxyInputError("proxy_password", "填写代理密码时必须填写用户名。")
     cloud_proxy_url(kind, host, port, username, password)
     return {"id": old.get("id") or secrets.token_hex(16), "name": name, "proxy_type": kind,
             "proxy_host": host, "proxy_port": port, "proxy_username": username, "proxy_password": password,
@@ -2594,12 +2616,18 @@ async def api_cloud_proxies(request: Request) -> Response:
             raise ValueError("invalid proxy id")
         old = _cloud_proxy_store.get(ident) if ident else None
         if ident and not old:
-            return jerr("unknown cloud proxy", 404)
+            return jerr("代理不存在，请刷新后重试。", 404)
         action = body.get("action", "save")
         if action == "probe":
             if not old:
                 return jerr("unknown cloud proxy", 404)
             return JSONResponse({"results": await cloud_probe_proxy(old)})
+        if action == "probe_preview":
+            candidate = dict(body)
+            if not candidate.get("name"):
+                candidate["name"] = old["name"] if old else "预览代理"
+            proxy = cloud_proxy_input(candidate, old)
+            return JSONResponse({"results": await cloud_probe_proxy(proxy)})
         if action == "delete":
             if not old:
                 return jerr("unknown cloud proxy", 404)
@@ -2611,13 +2639,15 @@ async def api_cloud_proxies(request: Request) -> Response:
             raise ValueError("invalid action")
         proxy = cloud_proxy_input(body, old)
         if any(p["name"] == proxy["name"] and p["id"] != proxy["id"] for p in _cloud_proxy_store.all()):
-            return jerr("duplicate proxy name", 409)
+            return JSONResponse({"error": "代理名称已存在，请换一个名称。", "field": "name"}, status_code=409)
         _cloud_proxy_store.put(proxy)
         return JSONResponse({"ok": True, "proxy": cloud_proxy_public(proxy)})
+    except CloudProxyInputError as exc:
+        return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
     except (TypeError, KeyError, ValueError):
-        return jerr("invalid cloud proxy", 400)
+        return jerr("代理请求无效，请检查填写内容。", 400)
     except (sqlite3.Error, InvalidToken):
-        return jerr("cloud proxy storage unavailable", 503)
+        return jerr("代理存储暂不可用，请稍后重试。", 503)
 
 
 def cloud_base(account):
