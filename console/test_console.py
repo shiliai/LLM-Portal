@@ -2057,3 +2057,55 @@ def test_cloud_proxy_probe_uses_fixed_tls_targets_without_api_keys(console, monk
     failed = asyncio.run(console.cloud_probe_proxy({'proxy_type': 'http', 'proxy_host': 'fake.local', 'proxy_port': 8080,
                                                     'proxy_username': 'fake-user', 'proxy_password': 'fake-password'}))
     assert all(not r['reachable'] and r['status'] is None and not r['auth_required'] for r in failed)
+
+
+def test_cloud_proxy_preview_is_unsaved_and_uses_effective_credentials(console, monkeypatch):
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    seen = []
+    async def fake_probe(proxy):
+        seen.append(proxy)
+        return [{'provider': 'openai', 'reachable': True, 'status': 401, 'auth_required': True},
+                {'provider': 'anthropic', 'reachable': False, 'status': None, 'auth_required': False}]
+    monkeypatch.setattr(console, 'cloud_probe_proxy', fake_probe)
+    fields = {'action': 'probe_preview', 'name': '香港代理', 'proxy_type': 'socks5',
+              'proxy_host': 'example.test', 'proxy_port': 1080,
+              'proxy_username': 'user@name', 'proxy_password': 'pass:/@'}
+    result = client.post('/console/api/cloud/proxies', headers=hdr, json=fields)
+    assert result.status_code == 200 and len(result.json()['results']) == 2
+    assert 'pass:/@' not in result.text and 'user@name' not in result.text
+    assert console.cloud_proxy_url(seen[0]['proxy_type'], seen[0]['proxy_host'], seen[0]['proxy_port'],
+                                   seen[0]['proxy_username'], seen[0]['proxy_password']) == 'socks5://user%40name:pass%3A%2F%40@example.test:1080'
+    assert console._cloud_proxy_store.all() == []
+    saved = client.post('/console/api/cloud/proxies', headers=hdr, json={**fields, 'action': 'save'})
+    assert saved.status_code == 200 and saved.json()['proxy']['name'] == '香港代理'
+    ident = saved.json()['proxy']['id']
+    before = console._cloud_proxy_store.get(ident)
+    preview = client.post('/console/api/cloud/proxies', headers=hdr, json={'action': 'probe_preview', 'id': ident})
+    assert preview.status_code == 200 and seen[-1]['proxy_password'] == 'pass:/@'
+    assert console._cloud_proxy_store.get(ident) == before
+    preview = client.post('/console/api/cloud/proxies', headers=hdr, json={'action': 'probe_preview', 'id': ident,
+        'replace_auth': True, 'proxy_username': '', 'proxy_password': ''})
+    assert preview.status_code == 200 and seen[-1]['proxy_password'] == '' and seen[-1]['proxy_username'] == ''
+    assert console._cloud_proxy_store.get(ident) == before
+    no_csrf = {k: v for k, v in hdr.items() if k.lower() != 'x-requested-with'}
+    assert client.post('/console/api/cloud/proxies', headers=no_csrf, json=fields).status_code == 403
+
+
+def test_cloud_proxy_validation_returns_chinese_field_errors(console, monkeypatch):
+    install_litellm_stub(monkeypatch, _handler)
+    client, hdr = _admin_client(console)
+    base = {'name': '香港代理', 'proxy_type': 'http', 'proxy_host': 'proxy.example', 'proxy_port': 8080}
+    cases = [({'proxy_host': 'proxy.example:'}, 'proxy_host', '冒号'),
+             ({'proxy_port': 0}, 'proxy_port', '端口'),
+             ({'name': ''}, 'name', '名称'),
+             ({'proxy_password': 'fake-secret'}, 'proxy_password', '用户名')]
+    for override, field, word in cases:
+        response = client.post('/console/api/cloud/proxies', headers=hdr, json={**base, **override})
+        assert response.status_code == 400 and response.json()['field'] == field
+        assert word in response.json()['error'] and 'fake-secret' not in response.text
+    first = client.post('/console/api/cloud/proxies', headers=hdr, json=base)
+    assert first.status_code == 200
+    duplicate = client.post('/console/api/cloud/proxies', headers=hdr, json=base)
+    assert duplicate.status_code == 409 and duplicate.json()['field'] == 'name'
+    assert '名称' in duplicate.json()['error']
