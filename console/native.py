@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from urllib.parse import quote
 
 import httpx
+try:
+    import billing_gateway
+except ModuleNotFoundError:
+    from console import billing_gateway
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 PATHS = {"chat/completions": "openai", "completions": "openai", "responses": "openai",
@@ -170,20 +174,36 @@ async def native(request, console):
     except sqlite3.Error:
         return err('usage unavailable', 503)
     tokens = {}
+    billing_path = '/v1/' + path
+    ticket, billing_error = billing_gateway.reserve(getattr(console, 'billing', None), account, billing_path, body)
+    if billing_error:
+        update_db(dbpath, ident, billing_error.status_code, int((time.monotonic()-started)*1000), tokens)
+        return billing_error
+    sent = False
     try:
         client = httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False, timeout=httpx.Timeout(600, connect=10))
         url = TARGETS[provider] + '/v1/' + path
         req = client.build_request('POST', url, params=list(request.query_params.multi_items()), headers=headers, content=body)
+        sent = True
         upstream_response = await client.send(req, stream=True, follow_redirects=False)
     except (httpx.HTTPError, ValueError, ImportError):
         if 'client' in locals(): await client.aclose()
+        billing_gateway.finish(ticket, 'frozen' if sent else 'released', {}, 'connection_error' if sent else 'pre_send_error')
         update_db(dbpath, ident, 502, int((time.monotonic()-started)*1000), tokens)
         return err('upstream connection failed', 502)
+    except BaseException:
+        try:
+            if 'client' in locals(): await client.aclose()
+        finally:
+            billing_gateway.finish(ticket, 'frozen' if sent else 'released', {}, 'connection_error' if sent else 'pre_send_error')
+        raise
     status = upstream_response.status_code
     safe_headers = {k: v for k, v in upstream_response.headers.items()
                     if (k.lower() in {'content-type', 'cache-control', 'content-encoding', 'request-id', 'x-request-id', 'retry-after'}
                         or k.lower().startswith(('x-ratelimit-', 'ratelimit-', 'x-rate-limit-', 'rate-limit-')))
                     and account['key'] not in v and key not in v}
+    if status >= 300:
+        billing_gateway.finish(ticket, 'frozen', {}, 'upstream_error')
     if 300 <= status < 400:
         await upstream_response.aclose(); await client.aclose()
         update_db(dbpath, ident, 502, int((time.monotonic()-started)*1000), tokens)
@@ -216,7 +236,7 @@ async def native(request, console):
         finally:
             await upstream_response.aclose(); await client.aclose()
             update_db(dbpath, ident, status, int((time.monotonic()-started)*1000), tokens)
-    return StreamingResponse(stream(), status_code=status, headers=safe_headers)
+    return billing_gateway.wrap(StreamingResponse(stream(), status_code=status, headers=safe_headers), ticket, provider, billing_path)
 
 
 async def usage(request, console):

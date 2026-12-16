@@ -34,6 +34,14 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
     async def run():
         info = {'models': ['alias'], 'metadata': {'group': 'team'}}
         calls = []
+        reservations = []
+        class Billing:
+            def reserve(self, account, path, body):
+                record = [path, body, None]
+                reservations.append(record)
+                class Ticket:
+                    def finish(self, status, usage, reason): record[2] = (status, usage, reason)
+                return Ticket()
         deployments = []
         accounts = [{'enabled': True, 'provider': 'openai', 'groups': ['team'], 'models': [{'name': 'alias', 'upstream_model': 'gpt-real'}], 'key': 'provider-secret'}]
         class Store:
@@ -43,7 +51,7 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
                 return 200, {'data': deployments}
             assert (method, path, key) == ('GET', '/key/info', 'virtual-secret')
             return 200, {'info': info}
-        console = SimpleNamespace(LITELLM_MASTER_KEY='master', ll_json=ll, _cloud_store=Store(), STATE_DIR=tmp_path, cloud_account_proxy_url=lambda a: 'http://proxy:1234', cloud_owns_dep=lambda account, dep: dep['litellm_params'].get('api_base') == 'cloud-account')
+        console = SimpleNamespace(billing=Billing(), LITELLM_MASTER_KEY='master', ll_json=ll, _cloud_store=Store(), STATE_DIR=tmp_path, cloud_account_proxy_url=lambda a: 'http://proxy:1234', cloud_owns_dep=lambda account, dep: dep['litellm_params'].get('api_base') == 'cloud-account')
         real_client = httpx.AsyncClient
         class BytesStream(httpx.AsyncByteStream):
             def __init__(self, data): self.data = data
@@ -52,7 +60,8 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
             calls.append(req)
             if req.url.params.get('fail'):
                 return httpx.Response(429, stream=BytesStream(b'provider-secret virtual-secret'), headers={'content-type': 'text/plain'})
-            return httpx.Response(200, stream=BytesStream(b'data: {"usage":{"input_tokens":4,"output_tokens":7}}\n\ndata: [DONE]\n\n'), headers={'content-type': 'text/event-stream', 'x-request-id': 'req-1', 'request-id': 'req-2', 'retry-after': '2', 'x-ratelimit-remaining-requests': '12'})
+            names = b'"input_tokens":4,"output_tokens":7' if req.url.path.endswith('/responses') else b'"prompt_tokens":4,"completion_tokens":7'
+            return httpx.Response(200, stream=BytesStream(b'data: {"usage":{' + names + b'}}\n\ndata: [DONE]\n\n'), headers={'content-type': 'text/event-stream', 'x-request-id': 'req-1', 'request-id': 'req-2', 'retry-after': '2', 'x-ratelimit-remaining-requests': '12'})
         def factory(**kw):
             assert kw['proxy'] == 'http://proxy:1234'
             return real_client(transport=httpx.MockTransport(handler))
@@ -90,4 +99,7 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
             records = db.execute('select status,input_tokens,output_tokens from native_usage order by id').fetchall()
         assert records == [(200, 4, 7), (429, None, None), (200, 4, 7)]
         assert len(calls) == 3
+        assert reservations[0] == ['/v1/chat/completions', b'{ "model" : "gpt-real" }', ('settled', {'prompt_tokens': 4, 'completion_tokens': 7}, 'complete')]
+        assert reservations[1][2] == ('frozen', {}, 'upstream_error')
+        assert reservations[2][2] == ('settled', {'input_tokens': 4, 'output_tokens': 7}, 'complete')
     asyncio.run(run())
