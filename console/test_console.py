@@ -2230,3 +2230,84 @@ def test_cloud_models_batch_save_retains_existing_alias(console, monkeypatch):
     assert result.status_code == 200 and len(deployments) == 153
     assert any(d['model_name'] == 'saved-alias' and d['litellm_params']['model'] == 'openai/model-0' for d in deployments)
     assert any(d['model_name'] == long_id for d in deployments)
+
+
+def test_billing_gateway_internal_cloud_reservation_and_settlement(console, monkeypatch):
+    ident = 'a' * 32
+    account = {'id': ident, 'provider': 'openai', 'enabled': True, 'key': 'official-key',
+               'proxy_type': 'direct', 'proxy_host': '', 'proxy_port': 0, 'proxy_username': '', 'proxy_password': ''}
+    monkeypatch.setattr(console, '_cloud_store', SimpleNamespace(get=lambda key: account if key == ident else None))
+    monkeypatch.setattr(console, 'CLOUD_FORWARD_TOKEN', 'internal-token')
+    reservations, forwarded = [], []
+    class Billing:
+        def reserve(self, actual_account, path, body):
+            record = [actual_account['id'], path, body, None]
+            reservations.append(record)
+            class Ticket:
+                def finish(self, status, usage, reason): record[3] = (status, usage, reason)
+            return Ticket()
+    monkeypatch.setattr(console, 'billing', Billing(), raising=False)
+    async def fake_forward(forward_account, method, path, query, headers, body):
+        forwarded.append((method, path, body))
+        async def stream():
+            yield b'{"usage":{"prompt_tokens":12,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":4}}}'
+        return console.StreamingResponse(stream(), media_type='application/json')
+    monkeypatch.setattr(console, 'cloud_forward', fake_forward)
+    client = TestClient(console.app)
+    headers = {'Authorization': 'Bearer ' + console.cloud_forward_token(ident)}
+    result = client.post(f'/internal/cloud/{ident}/v1/chat/completions', headers=headers, content=b'{"model":"actual-model"}')
+    assert result.status_code == 200 and result.json()['usage']['completion_tokens'] == 3
+    assert reservations == [[ident, '/v1/chat/completions', b'{"model":"actual-model"}', ('settled', {'prompt_tokens': 12, 'completion_tokens': 3, 'prompt_tokens_details': {'cached_tokens': 4}}, 'complete')]]
+    assert client.get(f'/internal/cloud/{ident}/v1/models', headers=headers).status_code == 200
+    assert client.post(f'/internal/cloud/{ident}/v1/messages/count_tokens', headers=headers, content=b'{}').status_code == 200
+    assert len(reservations) == 1
+    class Denied:
+        def reserve(self, *args): raise ValueError('private')
+    monkeypatch.setattr(console, 'billing', Denied())
+    result = client.post(f'/internal/cloud/{ident}/v1/chat/completions', headers=headers, content=b'{}')
+    assert result.status_code == 402 and 'private' not in result.text and len(forwarded) == 3
+    monkeypatch.delattr(console, 'billing')
+    result = client.post(f'/internal/cloud/{ident}/v1/chat/completions', headers=headers, content=b'{}')
+    assert result.status_code == 503 and len(forwarded) == 3
+
+
+def test_billing_gateway_native_route_reserves_rewritten_model(console, monkeypatch):
+    import sys
+    import httpx
+    monkeypatch.setitem(sys.modules, console.__name__, console)
+    account = {'id': 'native-account', 'enabled': True, 'provider': 'openai', 'groups': ['default'],
+               'models': [{'name': 'alias', 'upstream_model': 'gpt-real'}], 'key': 'upstream-key'}
+    monkeypatch.setattr(console, '_cloud_store', SimpleNamespace(all=lambda: [account]))
+    monkeypatch.setattr(console, 'cloud_account_proxy_url', lambda account: None)
+    async def ll(method, path, **kwargs):
+        return 200, {'info': {'models': ['alias'], 'metadata': {'group': 'default'}}}
+    monkeypatch.setattr(console, 'll_json', ll)
+    records = []
+    class Billing:
+        def reserve(self, account, path, body):
+            row = [path, body, None]
+            records.append(row)
+            class Ticket:
+                def finish(self, status, usage, reason): row[2] = (status, usage, reason)
+            return Ticket()
+    monkeypatch.setattr(console, 'billing', Billing(), raising=False)
+    real_client = httpx.AsyncClient
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"usage":{"input_tokens":8,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}'
+    async def upstream(req):
+        assert req.content == b'{"model":"gpt-real"}'
+        return httpx.Response(200, stream=Stream(), headers={'content-type': 'application/json'})
+    monkeypatch.setattr(console.native_api.httpx, 'AsyncClient', lambda **kw: real_client(transport=httpx.MockTransport(upstream)))
+    client = TestClient(console.app)
+    response = client.post('/native/v1/responses', headers={'Authorization': 'Bearer virtual-key'}, content=b'{"model":"alias"}')
+    assert response.status_code == 200
+    assert records == [['/v1/responses', b'{"model":"gpt-real"}', ('settled', {'input_tokens': 8, 'output_tokens': 2, 'input_tokens_details': {'cached_tokens': 3}}, 'complete')]]
+    class Denied:
+        def reserve(self, *args): raise ValueError('private')
+    monkeypatch.setattr(console, 'billing', Denied())
+    response = client.post('/native/v1/responses', headers={'Authorization': 'Bearer virtual-key'}, content=b'{"model":"alias"}')
+    assert response.status_code == 402 and 'private' not in response.text
+    monkeypatch.delattr(console, 'billing')
+    response = client.post('/native/v1/responses', headers={'Authorization': 'Bearer virtual-key'}, content=b'{"model":"alias"}')
+    assert response.status_code == 503 and len(records) == 1

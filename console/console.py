@@ -2861,6 +2861,12 @@ async def api_cloud_accounts(request: Request) -> Response:
         return jerr("cloud account operation failed; account remains disabled", 502)
 
 
+try:
+    import billing_gateway
+except ModuleNotFoundError:
+    from console import billing_gateway
+
+
 async def internal_cloud(request: Request) -> Response:
     supplied = request.headers.get("authorization", "")
     token = supplied[7:] if supplied.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
@@ -2876,8 +2882,18 @@ async def internal_cloud(request: Request) -> Response:
         proxy = cloud_account_proxy_url(account)
     except (ValueError, KeyError, TypeError):
         return jerr("cloud proxy unavailable", 503)
-    return await cloud_forward(ForwardAccount(account["provider"], account["key"], proxy), request.method,
-                               "/v1/" + request.path_params["path"], list(request.query_params.multi_items()), request.headers, await request.body())
+    path = "/v1/" + request.path_params["path"]
+    body = await request.body()
+    ticket, billing_error = billing_gateway.reserve(globals().get('billing'), account, path, body)
+    if billing_error:
+        return billing_error
+    try:
+        response = await cloud_forward(ForwardAccount(account["provider"], account["key"], proxy), request.method,
+                                       path, list(request.query_params.multi_items()), request.headers, body)
+    except BaseException:
+        billing_gateway.finish(ticket, 'frozen', {}, 'connection_error')
+        raise
+    return billing_gateway.wrap(response, ticket, account["provider"], path)
 
 
 # ---------------------------------------------------------------- 分组
