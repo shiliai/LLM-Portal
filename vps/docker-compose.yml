@@ -70,6 +70,12 @@ services:
       COMPAT_MAX_TOKENS_CAPS: ${COMPAT_MAX_TOKENS_CAPS:-}
       # 思考预算：模型组:预算 token，逗号分隔（如 DeepSeek-V4.1-Flash-1017:16384）；留空=不注入
       COMPAT_THINKING_BUDGETS: ${COMPAT_THINKING_BUDGETS:-}
+      # dsh 兼容预裁剪（issue #220）：key 的 sha256（小写十六进制）逗号分隔，或 *；留空=关闭。
+      # 只作用于 User-Agent 为 deepseek-harness 的请求；参数 阈值/头/尾（码点），留空=dsh 默认 8192/4096/1024
+      COMPAT_DSH_PRUNE_KEYS: ${COMPAT_DSH_PRUNE_KEYS:-}
+      COMPAT_DSH_PRUNE_PARAMS: ${COMPAT_DSH_PRUNE_PARAMS:-}
+      # 前缀分歧诊断（issue #220）：1=开启，只写 compat.prefix_divergence 指标，不改请求
+      COMPAT_PREFIX_DIAG: ${COMPAT_PREFIX_DIAG:-0}
     volumes:
       - /var/lib/private-llm/conversation-monitor:/var/lib/private-llm/conversation-monitor
     ports:

@@ -3,6 +3,6 @@ FROM python:3.14-slim
 WORKDIR /app
 COPY compat/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY live_requests.py conversation_monitor.py compat/compat_proxy.py compat/context_optimizer.py ./
+COPY live_requests.py conversation_monitor.py compat/compat_proxy.py compat/context_optimizer.py compat/dsh_prune.py compat/prefix_diag.py ./
 EXPOSE 8400
 CMD ["python", "compat_proxy.py"]

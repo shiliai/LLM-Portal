@@ -27,6 +27,11 @@
      带得更大时设为预算（上游思考到预算即被强制结束、接着作答，失控的思考循环因此
      能自行收场而不是耗尽输出上限）；客户端自带更小预算时以客户端为准。注入发生时
      响应带 x-portal-thinking-budget，指标记 compat.thinking_budget_applied。
+  7. dsh 兼容预裁剪（COMPAT_DSH_PRUNE_KEYS，issue #220）：User-Agent 为 deepseek-harness
+     且 key 在名单内的请求，超长工具结果按 dsh pruner 完全相同的规则提前裁好，使 dsh
+     压缩时自己的裁剪不再改变后端看到的前缀；指标记 compat.dsh_prune。
+  8. 前缀分歧诊断（COMPAT_PREFIX_DIAG=1，issue #220）：只读，同一 key 的连续请求发生
+     中途改写时记录第一个分歧点，指标记 compat.prefix_divergence（只含长度与哈希）。
 
 原则：请求不命中任何规则 → 原始字节透传（保护 prompt cache 前缀与上游语义）；
 SSE 逐行流式转发、绝不缓冲完整响应；指标脱敏——只记规则版本/索引/哈希，
@@ -55,6 +60,12 @@ try:
     from context_optimizer import ContextOptimizer
 except ModuleNotFoundError:  # local package import from the repository root
     from compat.context_optimizer import ContextOptimizer
+try:
+    from dsh_prune import DshPruneConfig, apply_dsh_prune
+    from prefix_diag import PrefixTracker
+except ModuleNotFoundError:  # local package import from the repository root
+    from compat.dsh_prune import DshPruneConfig, apply_dsh_prune
+    from compat.prefix_diag import PrefixTracker
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
@@ -91,6 +102,9 @@ def parse_group_ints(raw: str) -> dict[str, int]:
 
 MAX_TOKENS_CAPS = parse_group_ints(os.environ.get("COMPAT_MAX_TOKENS_CAPS", ""))
 THINKING_BUDGETS = parse_group_ints(os.environ.get("COMPAT_THINKING_BUDGETS", ""))
+DSH_PRUNE = DshPruneConfig.from_env(os.environ.get("COMPAT_DSH_PRUNE_KEYS", ""),
+                                    os.environ.get("COMPAT_DSH_PRUNE_PARAMS", ""))
+PREFIX_TRACKER = PrefixTracker() if os.environ.get("COMPAT_PREFIX_DIAG", "0") == "1" else None
 
 # 逐跳头 + 交给 httpx 按目标重建的头（Host/Content-Length/Accept-Encoding）；
 # Authorization、x-api-key、anthropic-version、anthropic-beta、X-Forwarded-For 等一律原样透传
@@ -544,13 +558,16 @@ async def compat_proxy(request: Request) -> Response:
             return error_response(exc, proto)
         sys_info = normalize_anthropic_messages(parsed) if proto == "anthropic" else None
         dsml_info = normalize_dsml_history(parsed) if proto == "openai" else None
+        dsh_info = None
+        if DSH_PRUNE.enabled_for(credential, request.headers.get("user-agent")):
+            dsh_info = apply_dsh_prune(parsed, proto, DSH_PRUNE)
         optimized, optimization_info = OPTIMIZER.transform(parsed, credential)
         parsed = optimized
         cap_info = clamp_max_tokens(parsed, proto, MAX_TOKENS_CAPS)
         # count_tokens 不生成，没有思考可限
         if not path.endswith("/count_tokens"):
             budget_info = apply_thinking_budget(parsed, proto, THINKING_BUDGETS)
-        if tc_info or sys_info or dsml_info or cap_info or budget_info:
+        if tc_info or sys_info or dsml_info or cap_info or budget_info or dsh_info:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if tc_info:
                 metric("compat.tool_choice_rewrite", endpoint=path, **tc_info)
@@ -564,6 +581,8 @@ async def compat_proxy(request: Request) -> Response:
             if budget_info:
                 metric("compat.thinking_budget_applied", endpoint=path, model=budget_info["model"],
                        budget=budget_info["budget"], requested=budget_info["requested"])
+            if dsh_info:
+                metric("compat.dsh_prune", endpoint=path, model=parsed.get("model"), **dsh_info)
         if optimization_info["enabled"] and optimization_info["changed"]:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if optimization_info["mode"] != "off":
@@ -583,6 +602,14 @@ async def compat_proxy(request: Request) -> Response:
                    kept=image_evict.get("kept"),
                    last_user_degraded=image_evict.get("last_user_degraded"),
                    bytes_removed=image_evict.get("bytes_removed", 0))
+
+    if PREFIX_TRACKER is not None and isinstance(parsed, dict) and not path.endswith("/count_tokens"):
+        try:
+            divergence = PREFIX_TRACKER.observe(hashlib.sha256(credential.encode()).hexdigest()[:12], parsed, proto)
+        except Exception:  # 诊断绝不影响转发
+            divergence = None
+        if divergence:
+            metric("compat.prefix_divergence", endpoint=path, model=parsed.get("model"), **divergence)
 
     live_row = LIVE_REQUESTS.rows.get(request.scope.get("live_request_id"))
     if live_row is not None:
