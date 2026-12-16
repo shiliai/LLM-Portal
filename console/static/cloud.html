@@ -1,7 +1,10 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>云端账号 · 远程模型网关</title><link rel="stylesheet" href="assets/portal.css">
-<style>#proxy-feedback[hidden], #proxy-test-results[hidden], #proxy-list-feedback[hidden] { display: none !important; }</style></head>
+<style>#proxy-feedback[hidden], #proxy-test-results[hidden], #proxy-list-feedback[hidden], #cloud-list-feedback[hidden], #cloud-model-feedback[hidden] { display: none !important; }
+#cloud-model-list { max-height: 280px; overflow: auto; border: 1px solid var(--border); border-radius: 4px; padding: 8px; }
+.cloud-model-row { display: block; overflow-wrap: anywhere; padding: 4px; }
+.cloud-model-summary { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }</style></head>
 <body data-page="cloud"><template id="page">
 <div class="pf-page-head"><div class="pf-desc">先配置并测试代理，再为 OpenAI 或 Anthropic 账号选择出口。多个账号可以共享代理。</div></div>
 <div id="proxy-list-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div>
@@ -16,22 +19,30 @@
 <div class="pf-form-row"><label>状态</label><label><input type="checkbox" id="proxy-enabled" checked> 启用</label></div>
 <div id="proxy-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div><div id="proxy-test-results" class="pf-banner" role="status" aria-live="polite" hidden></div>
 <button class="pf-btn" type="button" id="proxy-test">保存前测试</button> <button class="pf-btn primary" type="submit" id="proxy-save">保存代理</button> <button class="pf-btn" type="button" id="proxy-cancel">取消</button></form></div>
+<div id="cloud-list-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div>
 <div class="pf-card flush"><div class="pf-card-head"><div class="pf-card-title">云端账号</div><button class="pf-btn primary" id="cloud-new">新增账号</button></div>
 <table class="pf-table"><thead><tr><th>账号</th><th>提供商</th><th>模型</th><th>分组</th><th>出口</th><th>状态</th><th>操作</th></tr></thead><tbody id="cloud-list"></tbody></table></div>
 <div class="pf-card" id="cloud-editor" hidden><div class="pf-card-head"><div class="pf-card-title">账号设置</div></div>
 <form id="cloud-form"><div class="pf-form-row"><label>账号名</label><input class="pf-input" id="cloud-name" required></div>
 <div class="pf-form-row"><label>提供商</label><select class="pf-input" id="cloud-provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select></div>
 <div class="pf-form-row"><label>官方 Key</label><div><input class="pf-input" type="password" id="cloud-key" autocomplete="new-password"><div class="pf-desc">编辑时留空保留现有 Key。</div></div></div>
-<div class="pf-form-row"><label>模型</label><div><textarea class="pf-input" id="cloud-models" rows="4" required></textarea><div class="pf-desc">每行一个：对外模型名:官方模型名</div></div></div>
 <div class="pf-form-row"><label>分组</label><div><input class="pf-input" id="cloud-groups" value="default"><div class="pf-desc">组名以逗号分隔；default 为系统默认组。</div></div></div>
 <div class="pf-form-row"><label>出口</label><div><select class="pf-input" id="cloud-proxy"></select><div class="pf-desc">代理失效时请求会失败，不会自动直连。</div></div></div>
+<div class="pf-form-row"><label for="cloud-model-search">模型</label><div>
+<button class="pf-btn" id="cloud-fetch-models" type="button">测试并获取模型</button>
+<div id="cloud-model-feedback" class="pf-banner" role="status" aria-live="polite" hidden></div>
+<input class="pf-input" id="cloud-model-search" type="search" placeholder="筛选模型">
+<div><button class="pf-btn" id="cloud-select-all" type="button">全选</button> <button class="pf-btn" id="cloud-select-none" type="button">取消全选</button> <button class="pf-btn" id="cloud-select-filtered" type="button">选择筛选结果</button> <button class="pf-btn" id="cloud-unselect-filtered" type="button">取消筛选结果</button> <span id="cloud-model-count" aria-live="polite"></span></div>
+<div id="cloud-model-list" role="group" aria-label="可选模型"></div><div class="pf-desc">已配置的模型及别名会保留；更改 Key 或出口后请重新获取模型。</div>
+</div></div>
 <div class="pf-form-row"><label>状态</label><label><input type="checkbox" id="cloud-enabled" checked> 启用</label></div>
-<button class="pf-btn primary" type="submit">保存账号</button> <button class="pf-btn" type="button" id="cloud-cancel">取消</button></form></div>
+<button class="pf-btn primary" type="submit" id="cloud-save">保存账号</button> <button class="pf-btn" type="button" id="cloud-cancel">取消</button></form></div>
 </template><script src="assets/portal.js?v=20260914-spa"></script><script>
 (function () {
   'use strict';
   window.pfReady.then(function () {
     var accounts = [], proxies = [], editing = null, editingProxy = null, replaceProxyAuth = false, proxyUrlInvalid = false, proxyRevision = 0, proxyGeneration = 0;
+    var cloudModels = new Map(), cloudGeneration = 0, cloudIdentityRevision = 0, cloudEditRevision = 0;
     function el(id) { return document.getElementById(id); }
     function cell(row, value) { var td = document.createElement('td'); td.textContent = value; row.appendChild(td); }
     function action(row, label, fn) { var b = document.createElement('button'); b.className = 'pf-btn'; b.textContent = label; b.type = 'button'; b.addEventListener('click', fn); row.appendChild(b); }
@@ -91,10 +102,31 @@
       if (a.proxy_id) { var p = proxies.find(function(x){return x.id === a.proxy_id;}); return p ? p.name + (p.enabled ? '' : '（已禁用）') : '代理不可用'; }
       return a.proxy_id === '' || a.proxy_type === 'direct' ? '直连' : '原账号代理（' + a.proxy_type + '）';
     }
+    function cloudStatus(message, error) {var box=el('cloud-model-feedback'); box.hidden=false; box.textContent=message; box.style.color=error ? 'var(--red)' : '';}
+    function savedModels() {
+      cloudModels=new Map();
+      (editing ? editing.models : []).forEach(function(m){
+        var row=cloudModels.get(m.upstream_model);
+        if(!row) {row={id:m.upstream_model, mappings:[], selected:true, saved:true, discovered:false}; cloudModels.set(row.id,row);}
+        row.mappings.push({name:m.name,upstream_model:m.upstream_model});
+      });
+    }
+    function visibleModels() {var q=el('cloud-model-search').value.trim().toLowerCase(); return Array.from(cloudModels.values()).filter(function(row){return !q || row.id.toLowerCase().indexOf(q)>=0 || row.mappings.some(function(m){return m.name.toLowerCase().indexOf(q)>=0;});});}
+    function modelCount() {var rows=Array.from(cloudModels.values()); el('cloud-model-count').textContent='已选 '+rows.filter(function(x){return x.selected;}).length+' / '+rows.length+' 个模型';}
+    function renderModels() {
+      var list=el('cloud-model-list'), rows=visibleModels(), fragment=document.createDocumentFragment(); list.replaceChildren();
+      rows.forEach(function(row){var label=document.createElement('label'), check=document.createElement('input'), span=document.createElement('span'); label.className='cloud-model-row';
+        check.type='checkbox'; check.checked=row.selected; check.addEventListener('change',function(){row.selected=check.checked;cloudEditRevision++;modelCount();});
+        var aliases=row.mappings.filter(function(m){return m.name!==row.id;}).map(function(m){return m.name;});
+        span.textContent=' '+row.id+(aliases.length ? '（已配置别名：'+aliases.join('、')+'）' : '')+(row.saved && !row.discovered ? '（已配置）' : '');
+        label.appendChild(check);label.appendChild(span);fragment.appendChild(label);
+      }); list.appendChild(fragment); if(!rows.length) {var empty=document.createElement('div');empty.className='pf-desc';empty.textContent=cloudModels.size ? '没有匹配的模型。' : '请先测试 Key 并获取模型。';list.appendChild(empty);} modelCount();
+    }
+    function invalidateCloudModels() {cloudIdentityRevision++; if(el('cloud-editor').hidden) return; var previous=cloudModels;savedModels();cloudModels.forEach(function(row){if(previous.has(row.id)) row.selected=previous.get(row.id).selected;});renderModels();cloudStatus('Key、提供商或出口已更改，请重新获取模型。',false);}
+    function invalidateCloudProxy(id) {if(!el('cloud-editor').hidden && el('cloud-proxy').value===id) invalidateCloudModels();}
     function edit(a) {
-      editing = a || null; el('cloud-editor').hidden = false; el('cloud-form').reset();
+      cloudGeneration++; cloudIdentityRevision++; cloudEditRevision=0; editing = a || null; el('cloud-editor').hidden = false; el('cloud-form').reset();
       el('cloud-provider').disabled = !!a; el('cloud-name').value = a ? a.name : ''; el('cloud-provider').value = a ? a.provider : 'openai';
-      el('cloud-models').value = a ? a.models.map(function(m){return m.name + ':' + m.upstream_model;}).join('\n') : '';
       el('cloud-groups').value = a ? a.groups.join(',') : 'default'; el('cloud-enabled').checked = a ? a.enabled : true; el('cloud-key').value = '';
       var select = el('cloud-proxy'); select.replaceChildren();
       function option(value, label, disabled) { var o = document.createElement('option'); o.value = value; o.textContent = label; o.disabled = !!disabled; select.appendChild(o); }
@@ -103,6 +135,7 @@
       proxies.forEach(function(p){option(p.id, p.name + (p.enabled ? '' : '（已禁用）'), !p.enabled && (!a || a.proxy_id !== p.id));});
       if (a && a.proxy_id && !proxies.some(function(p){return p.id === a.proxy_id;})) option(a.proxy_id, '原代理不可用');
       select.value = a ? (a.proxy_id == null ? (a.proxy_type === 'direct' ? '' : 'legacy') : a.proxy_id) : '';
+      el('cloud-model-search').value=''; el('cloud-model-feedback').hidden=true; el('cloud-fetch-models').disabled=false; el('cloud-save').disabled=false; savedModels(); renderModels();
     }
     function editProxy(p) {
       proxyGeneration++; proxyRevision=0; replaceProxyAuth=false; proxyUrlInvalid=false; editingProxy = p || null; el('proxy-editor').hidden = false; el('proxy-form').reset();
@@ -117,11 +150,11 @@
       proxies.forEach(function(p){var row = document.createElement('tr'); cell(row,p.name); cell(row,p.proxy_type); cell(row,p.proxy_host + ':' + p.proxy_port); cell(row,p.enabled ? '启用' : '禁用');
         var td = document.createElement('td'); action(td,'编辑',function(){editProxy(p);});
         action(td,'测试连接',function(){proxyCall({id:p.id,action:'probe'}).then(function(r){window.pfToast(r.results.map(function(x){return x.provider + '：' + (x.reachable ? 'TLS 可达，HTTP ' + x.status + '（未提供 Key）' : '连接失败');}).join('；'));}).catch(fail);});
-        action(td,p.enabled ? '禁用' : '启用',function(){proxyCall({id:p.id,enabled:!p.enabled}).then(reload).catch(fail);});
-        action(td,'删除',function(){if(window.confirm('删除代理 ' + p.name + '？')) proxyCall({id:p.id,action:'delete'}).then(reload).catch(fail);});
+        action(td,p.enabled ? '禁用' : '启用',function(){proxyCall({id:p.id,enabled:!p.enabled}).then(function(){invalidateCloudProxy(p.id);return reload();}).catch(fail);});
+        action(td,'删除',function(){if(window.confirm('删除代理 ' + p.name + '？')) proxyCall({id:p.id,action:'delete'}).then(function(){invalidateCloudProxy(p.id);return reload();}).catch(fail);});
         row.appendChild(td); el('proxy-list').appendChild(row);
       });
-      accounts.forEach(function(a){var row = document.createElement('tr'); cell(row,a.name); cell(row,a.provider); cell(row,a.models.map(function(m){return m.name;}).join(', ')); cell(row,a.groups.join(', ')); cell(row,proxyLabel(a)); cell(row,a.enabled ? '启用' : '禁用');
+      accounts.forEach(function(a){var row = document.createElement('tr'); cell(row,a.name); cell(row,a.provider); var summary=document.createElement('td');summary.className='cloud-model-summary';summary.textContent=a.models.length+' 个：'+a.models.slice(0,3).map(function(m){return m.name;}).join('、')+(a.models.length>3 ? ' …' : '');row.appendChild(summary);cell(row,a.groups.join(', ')); cell(row,proxyLabel(a)); cell(row,a.enabled ? '启用' : '禁用');
         var td = document.createElement('td'); action(td,'编辑',function(){edit(a);});
         action(td,'探测',function(){call({id:a.id,action:'probe'}).then(function(r){window.pfToast(r.ok ? '探测成功' : '探测失败（' + r.status + '）');}).catch(fail);});
         action(td,a.enabled ? '禁用' : '启用',function(){call({id:a.id,enabled:!a.enabled}).then(reload).catch(fail);});
@@ -151,19 +184,44 @@
     el('proxy-form').addEventListener('submit',async function(e){e.preventDefault(); el('proxy-list-feedback').hidden=true; var body=proxyBody(); if(!validProxy(body,true)) return;
       var generation=proxyGeneration, revision=proxyRevision; el('proxy-save').disabled=true;
       try {var saved=await proxyCall(body); if(generation!==proxyGeneration) return;
-        editingProxy=saved.proxy; var msg='代理「'+saved.proxy.name+'」已保存。'; var notice=el('proxy-list-feedback'); notice.textContent=msg; notice.hidden=false;
+        editingProxy=saved.proxy; invalidateCloudProxy(saved.proxy.id); var msg='代理「'+saved.proxy.name+'」已保存。'; var notice=el('proxy-list-feedback'); notice.textContent=msg; notice.hidden=false;
         if(revision===proxyRevision) {el('proxy-url').value=''; el('proxy-password').value=''; el('proxy-user').value=''; el('proxy-clear').checked=false; replaceProxyAuth=false; proxyFeedback(msg,false);}
         else proxyFeedback(msg+' 当前表单已更改，请再次保存。',false);
         await reload();
       } catch(err) {if(generation===proxyGeneration) showProxyError(err);}
       finally {if(generation===proxyGeneration) el('proxy-save').disabled=false;}
     });
-    el('cloud-new').addEventListener('click',function(){edit(null);}); el('cloud-cancel').addEventListener('click',function(){el('cloud-editor').hidden=true;});
-    el('cloud-form').addEventListener('submit',function(e){e.preventDefault();
-      var models=el('cloud-models').value.split('\n').filter(function(x){return x.trim();}).map(function(line){var parts=line.trim().split(':'); return {name:parts[0],upstream_model:parts[1] || parts[0]};});
+    el('cloud-new').addEventListener('click',function(){edit(null);}); el('cloud-cancel').addEventListener('click',function(){cloudGeneration++; el('cloud-key').value=''; el('cloud-editor').hidden=true;});
+    ['cloud-key','cloud-provider','cloud-proxy'].forEach(function(id){el(id).addEventListener(id==='cloud-key' ? 'input' : 'change',invalidateCloudModels);});
+    el('cloud-form').addEventListener('input',function(e){if(e.target.id!=='cloud-model-search') cloudEditRevision++;});
+    el('cloud-form').addEventListener('change',function(e){if(e.target.id!=='cloud-model-search') cloudEditRevision++;});
+    el('cloud-model-search').addEventListener('input',renderModels);
+    [['cloud-select-all',true,false],['cloud-select-none',false,false],['cloud-select-filtered',true,true],['cloud-unselect-filtered',false,true]].forEach(function(control){el(control[0]).addEventListener('click',function(){(control[2] ? visibleModels() : Array.from(cloudModels.values())).forEach(function(row){row.selected=control[1];}); cloudEditRevision++; renderModels();});});
+    el('cloud-fetch-models').addEventListener('click',async function(){
+      var body={action:'models_preview',id:editing ? editing.id : '',provider:el('cloud-provider').value,key:el('cloud-key').value};
+      if(el('cloud-proxy').value!=='legacy') body.proxy_id=el('cloud-proxy').value;
+      var generation=cloudGeneration, identity=cloudIdentityRevision; this.disabled=true; el('cloud-save').disabled=true; cloudStatus('正在测试 Key 并获取模型…',false);
+      try {var result=await call(body); if(generation!==cloudGeneration) return;
+        if(identity!==cloudIdentityRevision) {cloudStatus('Key、提供商或出口已更改，请重新获取模型。',false);return;}
+        var previous=cloudModels;savedModels();cloudModels.forEach(function(row){if(previous.has(row.id)) row.selected=previous.get(row.id).selected;});
+        result.models.forEach(function(id){var row=cloudModels.get(id), prior=previous.get(id);if(row) row.discovered=true;else cloudModels.set(id,{id:id,mappings:[{name:id,upstream_model:id}],selected:prior ? prior.selected : !editing,saved:false,discovered:true});});
+        cloudEditRevision++;renderModels();cloudStatus('获取成功，共 '+result.models.length+' 个官方模型。'+(editing ? ' 已保留现有模型及别名。' : ' 新账号默认全选。'),false);
+      } catch(err) {if(generation===cloudGeneration && identity===cloudIdentityRevision) {invalidateCloudModels();cloudStatus(err.error || '获取模型失败，请检查 Key 和代理。',true);}}
+      finally {if(generation===cloudGeneration) {el('cloud-fetch-models').disabled=false;el('cloud-save').disabled=false;}}
+    });
+    el('cloud-form').addEventListener('submit',async function(e){e.preventDefault(); el('cloud-list-feedback').hidden=true;
+      if(el('cloud-fetch-models').disabled) return;
+      var models=[];cloudModels.forEach(function(row){if(row.selected) row.mappings.forEach(function(m){models.push(m);});});
+      if(!models.length) {cloudStatus('请先获取并选择至少一个模型。',true);return;}
       var body={id:editing ? editing.id : '',name:el('cloud-name').value.trim(),provider:el('cloud-provider').value,key:el('cloud-key').value,models:models,groups:el('cloud-groups').value.split(',').map(function(x){return x.trim();}).filter(Boolean),enabled:el('cloud-enabled').checked};
       if(el('cloud-proxy').value !== 'legacy') body.proxy_id=el('cloud-proxy').value;
-      call(body).then(function(){el('cloud-editor').hidden=true; return reload();}).catch(fail);
+      var generation=cloudGeneration, revision=cloudEditRevision;el('cloud-save').disabled=true;el('cloud-fetch-models').disabled=true;
+      try {var result=await call(body); if(generation!==cloudGeneration) return;editing=result.account;
+        var msg='云端账号「'+result.account.name+'」已保存。', notice=el('cloud-list-feedback');notice.textContent=msg;notice.hidden=false;
+        if(revision===cloudEditRevision) {el('cloud-key').value='';el('cloud-editor').hidden=true;} else cloudStatus(msg+' 表单已有未保存修改，请再次保存。',false);
+        await reload();
+      } catch(err) {if(generation===cloudGeneration) cloudStatus(err.error || '保存账号失败，请检查填写内容。',true);}
+      finally {if(generation===cloudGeneration) {el('cloud-save').disabled=false;el('cloud-fetch-models').disabled=false;}}
     });
     reload();
   });
