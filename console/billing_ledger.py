@@ -162,9 +162,18 @@ class Ledger:
             self._audit(db, account_id, None, 'configure', actor, {'limit': limit, 'cycle': cycle, 'time': time, 'day': day}, now)
             return self._totals(db, self._account(db, account_id, now))
 
+    def recover(self):
+        with self._tx() as db:
+            stale = db.execute("SELECT id FROM requests WHERE status='reserved'").fetchall()
+        for row in stale:
+            self.finish(row['id'], 'frozen', reason='process_restart')
+
     def summary(self, account_id):
         _text(account_id, 'account_id')
         with self._tx() as db:
+            if not db.execute('SELECT 1 FROM accounts WHERE id=?', (account_id,)).fetchone():
+                return dict(limit=0, spent=0, reserved=0, frozen=0, available=0,
+                            cycle='none', time='00:00', day=1, next_reset=None)
             return self._totals(db, self._account(db, account_id, _now()))
 
     def reset(self, account_id, actor):

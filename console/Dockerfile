@@ -17,6 +17,7 @@ WORKDIR /app
 COPY console/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY live_requests.py conversation_monitor.py console/console.py console/usage_db.py console/cloud_accounts.py console/native.py console/billing_gateway.py ./
+COPY console/billing.py console/billing_ledger.py console/billing_prices.py ./
 COPY cloud_forwarder/ cloud_forwarder/
 COPY console/static/ static/
 EXPOSE 8300

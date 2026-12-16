@@ -4113,6 +4113,18 @@ import logging
 logging.getLogger("uvicorn.access").addFilter(native_api.NativeAccessLogFilter())
 
 
+try:
+    from billing import Billing
+except ModuleNotFoundError:
+    from console.billing import Billing
+
+billing = Billing(STATE_DIR)
+
+
+async def api_billing(request):
+    return await billing.handle(request, sys.modules[__name__])
+
+
 async def api_native(request):
     return await native_api.native(request, sys.modules[__name__])
 
@@ -4122,6 +4134,7 @@ async def api_native_usage(request):
 
 
 api_routes = [
+    Route("/console/api/billing/{op}", api_billing, methods=["GET", "POST"]),
     Route("/native/v1/{path:path}", api_native, methods=["POST"]),
     Route("/console/api/native/usage", api_native_usage, methods=["GET"]),
     Route("/internal/cloud/{ident}/v1/{path:path}", internal_cloud, methods=["GET", "POST"]),
@@ -4192,9 +4205,15 @@ async def console_lifespan(app):
             await asyncio.to_thread(prune_expired, LIVE_REQUESTS_DB)
             await asyncio.sleep(60)
     cleanup = asyncio.create_task(cleanup_live_metadata())
+    # This service runs one uvicorn worker per state directory.
+    billing.ledger.recover()
+    price_refresh = asyncio.create_task(billing.daily())
     try:
         yield
     finally:
+        price_refresh.cancel()
+        with suppress(asyncio.CancelledError):
+            await price_refresh
         cleanup.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup
