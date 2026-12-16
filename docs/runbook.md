@@ -44,6 +44,8 @@
 12. **输出守护（2026-12-09）**：compat 按模型组提供两道输出侧守护，`.env` 配置、默认关闭（格式均为 `模型组:数值,*:数值`）。背景：思考型模型在大上下文里思考打转，客户端给的 131072 输出上限被全部烧在 reasoning 上，每轮约 24 分钟后以 length 空手而归，“继续”只会重放同一段上下文再打转。
     - **输出上限钳制 `COMPAT_MAX_TOKENS_CAPS`**：请求的输出 token 上限超出即压到上限，让失控更快结束；响应头 `x-portal-max-tokens-capped`，指标 `compat.max_tokens_clamped`。
     - **思考预算注入 `COMPAT_THINKING_BUDGETS`**：请求不带预算或带得更大时设为预算，客户端自带更小预算时以客户端为准；支持该参数的上游会在思考到预算时强制结束思考并接着作答（finish=stop），对话得以自行延续。响应头 `x-portal-thinking-budget`，指标 `compat.thinking_budget_applied`。OpenAI 协议写顶层 `thinking_budget`，Anthropic 协议写 `extra_body`（顶层字段会被协议转换丢弃）。
+    - **dsh 兼容预裁剪 `COMPAT_DSH_PRUNE_KEYS`**（issue #220）：deepseek-harness 接近上下文阈值时会把整段历史里超过 8192 码点的工具结果改写成「头 4096 + 标记 + 尾 1024」，改写点通常在会话开头，后端前缀缓存因此几乎整段失效（30 万 token 约 2–2.5 分钟）。开启后，名单内 key 的 dsh 请求在 portal 第一次见到超长工具结果时就按同一规则裁好，dsh 事后自己裁得到的是同一段文本，前缀不变。取舍：JSON/代码类大工具结果也会被裁中间部分，按 key 灰度。`COMPAT_DSH_PRUNE_PARAMS`（`阈值/头/尾`）须与客户端 pruner 配置一致。指标 `compat.dsh_prune`。
+    - **前缀分歧诊断 `COMPAT_PREFIX_DIAG=1`**：只读。同一 key 的连续请求出现中途改写（而不是追加）时，记录第一个分歧点的消息序号、角色、变化的字段、前后长度、是否带裁剪标记，以及之前的公共前缀字符数；只记长度和哈希，不记原文。指标 `compat.prefix_divergence`，用于判断 `cached=0` 是谁在哪里改了历史。
     - **思考预算只对支持 `thinking_budget` 的上游开启**（TensorFold 实测支持；不支持的上游可能对未知字段报 400，等于把该模型组的请求全部打挂）。数值取法：预算略高于日常思考峰值（留数倍余量），钳制低于客户端常要的输出上限。未命中的请求保持原始字节透传。
 
 ## 2. VPS 部署（一次性）
