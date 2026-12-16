@@ -110,7 +110,11 @@ printf '%s\\n' "$CONSOLE_USAGE_PASSWORD" > "$CAPTURE_ENV"
     assert "\\getenv usage_password CONSOLE_USAGE_PASSWORD" in sql
     assert "SELECT format('CREATE ROLE console_usage LOGIN PASSWORD %L" in sql
     assert "ALTER ROLE console_usage PASSWORD :'usage_password';" in sql
-    assert sql.rstrip().endswith('GRANT SELECT ON TABLE public."LiteLLM_SpendLogs" TO console_usage;')
+    assert 'GRANT SELECT ON TABLE public."LiteLLM_SpendLogs" TO console_usage;' in sql
+    # 用量页区分「已删除密钥」与「无效密钥」：只读已删除 Key 表，且表存在才授权（全新卷首次部署前尚未建表）
+    assert sql.rstrip().endswith(
+        "DO $$ BEGIN IF to_regclass('public.\"LiteLLM_DeletedVerificationToken\"') IS NOT NULL THEN\n"
+        '  GRANT SELECT ON TABLE public."LiteLLM_DeletedVerificationToken" TO console_usage; END IF; END $$;')
 
 
 def test_deploy_registry_backup_gate_is_durable_and_non_secret():

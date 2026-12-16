@@ -39,6 +39,19 @@ async def connection():
     import os
     return await asyncpg.connect(os.environ["USAGE_DATABASE_URL"], command_timeout=5)
 
+async def deleted_keys() -> dict:
+    """已删除 Key 的 token 哈希 → 别名（LiteLLM_DeletedVerificationToken）。
+
+    用量明细里的 api_key 不在有效 Key 表时，靠它区分「真删过的 Key」和
+    「从未签发过的无效 Key」（公网扫描器拿外部 Key 撞库时会出现后者）。
+    """
+    conn = await connection()
+    try:
+        rows = await conn.fetch('SELECT token, key_alias FROM "LiteLLM_DeletedVerificationToken"')
+    finally:
+        await conn.close()
+    return {r["token"]: r["key_alias"] or "" for r in rows if r["token"]}
+
 _VALID_KEY = "(api_key = ('litellm_proxy_' || 'master' || '_key') OR api_key ~ '^[0-9a-f]{64}$')"
 _CACHED = "coalesce(nullif(metadata #>> '{usage_object,prompt_tokens_details,cached_tokens}','')::bigint,nullif(metadata #>> '{usage_object,cache_read_input_tokens}','')::bigint,0)"
 _ERROR = "coalesce(metadata #>> '{error_information,error_message}',metadata->>'error_str',metadata->>'status_code','failure')"
