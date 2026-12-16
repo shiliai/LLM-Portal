@@ -2437,6 +2437,214 @@ async def api_sites_models_delete(request: Request) -> Response:
     return JSONResponse({"ok": True, "site": site, "model": name, "port": port})
 
 
+# ---------------------------------------------------------------- 云账号（官方上游凭据始终留在加密库）
+try:
+    from cloud_accounts import CloudStore
+except ModuleNotFoundError:
+    from console.cloud_accounts import CloudStore
+try:
+    from cloud_forwarder.core import Account as ForwardAccount, forward as cloud_forward, proxy_url as cloud_proxy_url
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from cloud_forwarder.core import Account as ForwardAccount, forward as cloud_forward, proxy_url as cloud_proxy_url
+
+CLOUD_FORWARD_TOKEN = os.environ.get("CLOUD_FORWARD_TOKEN", "")
+CLOUD_BASE = os.environ.get("CLOUD_FORWARD_BASE", "http://private-llm-console:8300/internal/cloud").rstrip("/")
+_cloud_store = CloudStore(STATE_DIR / "cloud-accounts.db", _vault_fernet) if _vault_fernet else None
+
+
+def cloud_public(a):
+    return {k: a[k] for k in ("id", "name", "provider", "models", "groups", "enabled", "proxy_type", "proxy_host", "proxy_port")}
+
+
+def cloud_account_input(body, old=None):
+    if not isinstance(body, dict):
+        raise ValueError("invalid account")
+    old = old or {}
+    name = body.get("name", old.get("name", ""))
+    provider = body.get("provider", old.get("provider", ""))
+    models = body.get("models", old.get("models", []))
+    groups = body.get("groups", old.get("groups", ["default"]))
+    enabled = body.get("enabled", old.get("enabled", True))
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or provider not in ("openai", "anthropic"):
+        raise ValueError("invalid name or provider")
+    if old and provider != old["provider"]:
+        raise ValueError("provider cannot be changed")
+    if not isinstance(models, list) or not models or len(models) > 100 or any(not isinstance(m, dict) or not MODEL_RE.fullmatch(m.get("name") or "") or not MODEL_RE.fullmatch(m.get("upstream_model") or "") for m in models):
+        raise ValueError("invalid models")
+    if len({(m["name"], m["upstream_model"]) for m in models}) != len(models):
+        raise ValueError("duplicate models")
+    if not isinstance(groups, list) or not groups or any(not isinstance(g, str) or not GROUP_RE.fullmatch(g) for g in groups):
+        raise ValueError("invalid groups")
+    if not isinstance(enabled, bool):
+        raise ValueError("invalid status")
+    key = body.get("key") or old.get("key", "")
+    if not isinstance(key, str) or not key or any(ord(c) < 33 or ord(c) > 126 for c in key):
+        raise ValueError("invalid key")
+    clear = body.get("clear_proxy", False)
+    if not isinstance(clear, bool):
+        raise ValueError("invalid clear_proxy")
+    kind = "direct" if clear else body.get("proxy_type", old.get("proxy_type", "direct"))
+    if old and old["proxy_type"] != "direct" and kind == "direct" and not clear:
+        raise ValueError("explicit proxy clearing required")
+    host = "" if kind == "direct" else body.get("proxy_host", old.get("proxy_host", ""))
+    port = 0 if kind == "direct" else body.get("proxy_port", old.get("proxy_port", 0))
+    same_proxy = old and (kind, host, port) == (old.get("proxy_type"), old.get("proxy_host"), old.get("proxy_port"))
+    username = "" if kind == "direct" else (body.get("proxy_username") or (old.get("proxy_username", "") if same_proxy else ""))
+    password = "" if kind == "direct" else (body.get("proxy_password") or (old.get("proxy_password", "") if same_proxy else ""))
+    cloud_proxy_url(kind, host, port, username, password)
+    return {"id": old.get("id") or secrets.token_hex(16), "name": name, "provider": provider,
+            "models": [{"name": m["name"], "upstream_model": m["upstream_model"]} for m in models],
+            "groups": sorted(set(groups)), "enabled": enabled, "key": key, "proxy_type": kind,
+            "proxy_host": host, "proxy_port": port, "proxy_username": username, "proxy_password": password}
+
+
+def cloud_base(account):
+    suffix = "/v1" if account["provider"] == "openai" else ""
+    return f"{CLOUD_BASE}/{account['id']}{suffix}"
+
+
+def cloud_dep_params(account, model):
+    return {"model": account["provider"] + "/" + model["upstream_model"], "api_base": cloud_base(account),
+            "api_key": "os.environ/CLOUD_FORWARD_TOKEN", "tags": sorted(set(account["groups"]) - {"default"}),
+            "timeout": 600, "connect_timeout": 10}
+
+
+def cloud_owns_dep(account, dep):
+    return str((dep.get("litellm_params") or {}).get("api_base") or "").rstrip("/") == cloud_base(account)
+
+
+async def cloud_remove_deps(account):
+    for d in await litellm_deployments():
+        if cloud_owns_dep(account, d):
+            ident = (d.get("model_info") or {}).get("id")
+            if not ident:
+                raise RuntimeError("missing deployment id")
+            code, _ = await ll_json("POST", "/model/delete", json={"id": ident})
+            if code != 200:
+                raise RuntimeError("deployment deletion failed")
+
+
+async def cloud_add_deps(account, aliases=()):
+    created = []
+    try:
+        if account["enabled"]:
+            models = list(account["models"])
+            allowed = {m["upstream_model"] for m in models}
+            for alias in aliases:
+                if alias["upstream_model"] in allowed and alias not in models:
+                    models.append(alias)
+            for model in models:
+                code, result = await ll_json("POST", "/model/new", json={"model_name": model["name"], "litellm_params": cloud_dep_params(account, model)})
+                if code != 200:
+                    raise RuntimeError("deployment creation failed")
+                ident = (result.get("model_info") or {}).get("id") if isinstance(result, dict) else None
+                if not ident:
+                    raise RuntimeError("deployment id missing")
+                created.append(ident)
+    except Exception:
+        for ident in created:
+            await ll_json("POST", "/model/delete", json={"id": ident})
+        raise
+
+
+async def cloud_retag(account, groups):
+    for dep in await litellm_deployments():
+        if not cloud_owns_dep(account, dep):
+            continue
+        src, info = dep.get("litellm_params") or {}, dep.get("model_info") or {}
+        params = _dep_params(src, info, model=src.get("model"), api_base=src.get("api_base"), tags=groups)
+        params["api_key"] = "os.environ/CLOUD_FORWARD_TOKEN"
+        code, result = await ll_json("POST", "/model/new", json={"model_name": dep.get("model_name"), "litellm_params": params})
+        if code != 200:
+            raise RuntimeError("cloud deployment retag failed")
+        code, _ = await ll_json("POST", "/model/delete", json={"id": info.get("id")})
+        if code != 200:
+            new_id = (result.get("model_info") or {}).get("id") if isinstance(result, dict) else None
+            if new_id:
+                await ll_json("POST", "/model/delete", json={"id": new_id})
+            raise RuntimeError("cloud deployment retag failed")
+    _cloud_store.put({**account, "groups": sorted(set(groups))})
+
+
+@serialized_mcp_mutation
+async def api_cloud_accounts(request: Request) -> Response:
+    sess = await require(request)
+    if isinstance(sess, JSONResponse):
+        return sess
+    if not _cloud_store or not CLOUD_FORWARD_TOKEN:
+        return jerr("cloud accounts require encryption and CLOUD_FORWARD_TOKEN", 503)
+    if request.method == "GET":
+        return JSONResponse({"accounts": [cloud_public(a) for a in _cloud_store.all()]})
+    try:
+        body = await request.json()
+        ident = body.get("id", "")
+        old = _cloud_store.get(ident) if ident else None
+        if ident and not old:
+            return jerr("unknown cloud account", 404)
+        action = body.get("action", "save")
+        if action == "probe":
+            if not old:
+                return jerr("unknown cloud account", 404)
+            result = await cloud_forward(ForwardAccount(old["provider"], old["key"], cloud_proxy_url(old["proxy_type"], old["proxy_host"], old["proxy_port"], old["proxy_username"], old["proxy_password"])), "GET", "/v1/models", [], {}, b"")
+            if hasattr(result, "body_iterator"):
+                async for _ in result.body_iterator:
+                    pass
+            return JSONResponse({"ok": 200 <= result.status_code < 300, "status": result.status_code})
+        if action == "delete":
+            if not old:
+                return jerr("unknown cloud account", 404)
+            _cloud_store.put({**old, "enabled": False})
+            await cloud_remove_deps(old)
+            _cloud_store.delete(ident)
+            return JSONResponse({"ok": True})
+        if action != "save":
+            return jerr("unknown action", 400)
+        account = cloud_account_input(body, old)
+        if old and "suspended_models" in old:
+            account["suspended_models"] = old["suspended_models"]
+        if any(a["name"] == account["name"] and a["id"] != account["id"] for a in _cloud_store.all()):
+            return jerr("duplicate account name", 409)
+        if old and all(old[k] == account[k] for k in ("provider", "models", "groups", "enabled")):
+            _cloud_store.put(account)
+            return JSONResponse({"ok": True, "account": cloud_public(account)})
+        if old and all(old[k] == account[k] for k in ("provider", "models", "enabled")):
+            await cloud_retag(old, account["groups"])
+            _cloud_store.put(account)
+            return JSONResponse({"ok": True, "account": cloud_public(account)})
+        if old and old["enabled"]:
+            account["suspended_models"] = [
+                {"name": d.get("model_name"), "upstream_model": str((d.get("litellm_params") or {}).get("model") or "").removeprefix(old["provider"] + "/")}
+                for d in await litellm_deployments() if cloud_owns_dep(old, d)
+            ]
+        # Never route to uncommitted credentials. A failed update remains disabled.
+        _cloud_store.put({**account, "enabled": False})
+        if old:
+            await cloud_remove_deps(old)
+        await cloud_add_deps(account, account.pop("suspended_models", []) if account["enabled"] else ())
+        _cloud_store.put(account)
+        return JSONResponse({"ok": True, "account": cloud_public(account)})
+    except (ValueError, TypeError, KeyError):
+        return jerr("invalid cloud account", 400)
+    except (RuntimeError, httpx.HTTPError, sqlite3.Error):
+        return jerr("cloud account operation failed; account remains disabled", 502)
+
+
+async def internal_cloud(request: Request) -> Response:
+    supplied = request.headers.get("authorization", "")
+    token = supplied[7:] if supplied.lower().startswith("bearer ") else request.headers.get("x-api-key", "")
+    if not CLOUD_FORWARD_TOKEN or not _str_eq(token, CLOUD_FORWARD_TOKEN):
+        return jerr("unauthorized", 401)
+    if not _cloud_store:
+        return jerr("unavailable", 503)
+    account = _cloud_store.get(request.path_params["ident"])
+    if not account or not account["enabled"]:
+        return jerr("account unavailable", 404)
+    proxy = cloud_proxy_url(account["proxy_type"], account["proxy_host"], account["proxy_port"], account["proxy_username"], account["proxy_password"])
+    return await cloud_forward(ForwardAccount(account["provider"], account["key"], proxy), request.method,
+                               "/v1/" + request.path_params["path"], list(request.query_params.multi_items()), request.headers, await request.body())
+
+
 # ---------------------------------------------------------------- 分组
 
 async def group_snapshot() -> dict:
@@ -2450,12 +2658,17 @@ async def group_snapshot() -> dict:
         for g in (site_tags | {g for g in s["groups"] if g != "default"}):
             if g != "default":
                 groups.setdefault(g, {"sites": set(), "keys": 0})["sites"].add(s["name"])
+    clouds = _cloud_store.all() if _cloud_store else []
+    for account in clouds:
+        for g in account["groups"]:
+            if g != "default":
+                groups.setdefault(g, {"sites": set(), "keys": 0})["sites"].add("云账号/" + account["name"])
     for k in keys:
         g = ((k.get("metadata") or {}).get("group") or "default")
         if g != "default":
             groups.setdefault(g, {"sites": set(), "keys": 0})["keys"] += 1
     bound_default = sum(1 for k in keys if ((k.get("metadata") or {}).get("group") or "default") == "default")
-    live = [s["name"] for s in sites if s["status"] != "revoked"]
+    live = [s["name"] for s in sites if s["status"] != "revoked"] + ["云账号/" + a["name"] for a in clouds]
     mcp_counts = mcp_counts_by_group()
     for group in mcp_counts:
         groups.setdefault(group, {"sites": set(), "keys": 0})
@@ -2543,6 +2756,12 @@ async def api_groups_rename(request: Request) -> Response:
         if old in cur:
             errors += await retag_site(s, sorted((cur - {old}) | {new}))
             await sync_onboard_group(s["name"], sorted((set(s["groups"]) - {old}) | {new}))
+    for account in (_cloud_store.all() if _cloud_store else []):
+        if old in account["groups"]:
+            try:
+                await cloud_retag(account, (set(account["groups"]) - {old}) | {new})
+            except (RuntimeError, httpx.HTTPError):
+                return jerr("cloud deployment retag failed", 502)
     if errors:
         return jerr("; ".join(errors), 502)
     moved = 0
@@ -2605,6 +2824,12 @@ async def api_groups_delete(request: Request) -> Response:
         if name in cur:
             errors += await retag_site(s, sorted(cur - {name}))
             await sync_onboard_group(s["name"], sorted(set(s["groups"]) - {name}))
+    for account in (_cloud_store.all() if _cloud_store else []):
+        if name in account["groups"]:
+            try:
+                await cloud_retag(account, set(account["groups"]) - {name} or {"default"})
+            except (RuntimeError, httpx.HTTPError):
+                return jerr("cloud deployment retag failed", 502)
     if errors:
         return jerr("; ".join(errors), 502)
     return JSONResponse({"ok": True, "deleted": name})
@@ -2682,6 +2907,8 @@ async def api_models_alias(request: Request) -> Response:
                   "tags": dep_tags(d), "allowed_openai_params": PASS_THROUGH_OPENAI_PARAMS,
                   "connect_timeout": src.get("connect_timeout", 5),
                   "timeout": src.get("timeout", 600)}
+        if _cloud_store and any(cloud_owns_dep(a, d) for a in _cloud_store.all()):
+            params["api_key"] = "os.environ/CLOUD_FORWARD_TOKEN"
         for lim in ("rpm", "tpm"):
             if src.get(lim) is not None or info.get(lim) is not None:
                 params[lim] = src.get(lim) or info.get(lim)
@@ -3625,6 +3852,8 @@ async def console_static(request: Request) -> Response:
 
 
 api_routes = [
+    Route("/internal/cloud/{ident}/v1/{path:path}", internal_cloud, methods=["GET", "POST"]),
+    Route("/console/api/cloud", api_cloud_accounts, methods=["GET", "POST"]),
     Route("/console/api/login", api_login, methods=["POST"]),
     Route("/console/api/admin-login/state", api_admin_login_state, methods=["GET"]),
     Route("/console/api/admin-login", api_admin_login, methods=["POST"]),

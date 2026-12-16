@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>云端账号 · 远程模型网关</title><link rel="stylesheet" href="assets/portal.css"></head>
+<body data-page="cloud"><template id="page">
+<div class="pf-page-head"><div class="pf-desc">管理 OpenAI 和 Anthropic 官方账号；每个账号使用独立出口。</div><button class="pf-btn primary" id="cloud-new">新增账号</button></div>
+<div class="pf-card flush"><table class="pf-table"><thead><tr><th>账号</th><th>提供商</th><th>模型</th><th>分组</th><th>出口</th><th>状态</th><th>操作</th></tr></thead><tbody id="cloud-list"></tbody></table></div>
+<div class="pf-card" id="cloud-editor" hidden><div class="pf-card-head"><div class="pf-card-title">账号设置</div></div>
+<form id="cloud-form"><div class="pf-form-row"><label>账号名</label><input class="pf-input" id="cloud-name" required></div>
+<div class="pf-form-row"><label>提供商</label><select class="pf-input" id="cloud-provider"><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option></select></div>
+<div class="pf-form-row"><label>官方 Key</label><div><input class="pf-input" type="password" id="cloud-key" autocomplete="new-password"><div class="pf-desc">编辑时留空保留现有 Key。</div></div></div>
+<div class="pf-form-row"><label>模型</label><div><textarea class="pf-input" id="cloud-models" rows="4" required></textarea><div class="pf-desc">每行一个：对外模型名:官方模型名</div></div></div>
+<div class="pf-form-row"><label>分组</label><div><input class="pf-input" id="cloud-groups" value="default"><div class="pf-desc">组名以逗号分隔；default 为系统默认组。</div></div></div>
+<div class="pf-form-row"><label>出口</label><select class="pf-input" id="cloud-proxy"><option value="direct">直连</option><option value="http">HTTP CONNECT</option><option value="socks5">SOCKS5</option></select></div>
+<div class="pf-form-row"><label>代理地址和端口</label><div><input class="pf-input" id="cloud-host" placeholder="主机名或 IPv4"><input class="pf-input" type="number" min="1" max="65535" id="cloud-port" placeholder="端口"></div></div>
+<div class="pf-form-row"><label>代理认证</label><div><input class="pf-input" id="cloud-user" placeholder="用户名" autocomplete="off"><input class="pf-input" id="cloud-password" type="password" placeholder="密码" autocomplete="new-password"><div class="pf-desc">编辑时留空保留现有认证；更换代理地址时请重新填写。选择直连会明确清除代理。</div></div></div>
+<div class="pf-form-row"><label>状态</label><label><input type="checkbox" id="cloud-enabled" checked> 启用</label></div>
+<button class="pf-btn primary" type="submit">保存</button> <button class="pf-btn" type="button" id="cloud-cancel">取消</button></form></div>
+</template><script src="assets/portal.js?v=20260914-spa"></script><script>
+(function () {
+  'use strict';
+  window.pfReady.then(function () {
+    var accounts = [], editing = null;
+    function el(id) { return document.getElementById('cloud-' + id); }
+    function textCell(row, value) { var td = document.createElement('td'); td.textContent = value; row.appendChild(td); }
+    function action(row, label, fn) { var b = document.createElement('button'); b.className = 'pf-btn'; b.textContent = label; b.type = 'button'; b.addEventListener('click', fn); row.appendChild(b); }
+    function edit(a) {
+      editing = a || null; el('editor').hidden = false; el('form').reset();
+      el('provider').disabled = !!a; el('name').value = a ? a.name : ''; el('provider').value = a ? a.provider : 'openai';
+      el('models').value = a ? a.models.map(function (m) { return m.name + ':' + m.upstream_model; }).join('\n') : '';
+      el('groups').value = a ? a.groups.join(',') : 'default'; el('proxy').value = a ? a.proxy_type : 'direct';
+      el('host').value = a ? a.proxy_host : ''; el('port').value = a && a.proxy_port ? a.proxy_port : ''; el('enabled').checked = a ? a.enabled : true;
+      el('key').value = ''; el('user').value = ''; el('password').value = '';
+    }
+    function call(body) { return window.pfApi('POST', '/cloud', body); }
+    function reload() { return window.pfApi('GET', '/cloud').then(function (data) {
+      accounts = data.accounts; el('list').replaceChildren();
+      accounts.forEach(function (a) { var row = document.createElement('tr');
+        textCell(row, a.name); textCell(row, a.provider); textCell(row, a.models.map(function(m){return m.name;}).join(', '));
+        textCell(row, a.groups.join(', ')); textCell(row, a.proxy_type); textCell(row, a.enabled ? '启用' : '禁用');
+        var td = document.createElement('td'); action(td, '编辑', function(){edit(a);});
+        action(td, '探测', function(){call({id:a.id, action:'probe'}).then(function(r){window.pfToast(r.ok ? '探测成功' : '探测失败（' + r.status + '）');}).catch(fail);});
+        action(td, a.enabled ? '禁用' : '启用', function(){call({id:a.id, enabled:!a.enabled}).then(reload).catch(fail);});
+        action(td, '删除', function(){if (window.confirm('删除账号 ' + a.name + '？')) call({id:a.id, action:'delete'}).then(reload).catch(fail);});
+        row.appendChild(td); el('list').appendChild(row);
+      });
+    }).catch(fail); }
+    function fail(e) { window.pfErr(e.error || '操作失败'); }
+    el('new').addEventListener('click', function(){edit(null);}); el('cancel').addEventListener('click', function(){el('editor').hidden=true;});
+    el('form').addEventListener('submit', function(e){e.preventDefault();
+      var models = el('models').value.split('\n').filter(function(x){return x.trim();}).map(function(line){var parts=line.trim().split(':'); return {name:parts[0], upstream_model:parts[1] || parts[0]};});
+      var body = {id:editing ? editing.id : '', name:el('name').value.trim(), provider:el('provider').value, key:el('key').value,
+        models:models, groups:el('groups').value.split(',').map(function(x){return x.trim();}).filter(Boolean), enabled:el('enabled').checked,
+        proxy_type:el('proxy').value, proxy_host:el('host').value.trim(), proxy_port:Number(el('port').value), proxy_username:el('user').value, proxy_password:el('password').value,
+        clear_proxy:!!editing && editing.proxy_type !== 'direct' && el('proxy').value === 'direct'};
+      call(body).then(function(){el('editor').hidden=true; return reload();}).catch(fail);
+    });
+    reload();
+  });
+})();
+</script></body></html>

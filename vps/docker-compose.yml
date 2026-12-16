@@ -34,6 +34,7 @@ services:
     command: ["--config", "/app/proxy/config.yaml", "--port", "4000"]
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      CLOUD_FORWARD_TOKEN: ${CLOUD_FORWARD_TOKEN:-}
       DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD}@private-llm-postgres:5432/litellm
       STORE_MODEL_IN_DB: "True"
     networks:
@@ -167,6 +168,7 @@ services:
       MCP_HUB_READY_TIMEOUT: ${MCP_HUB_READY_TIMEOUT:-45}
       MCP_HUB_READY_POLL_INTERVAL: ${MCP_HUB_READY_POLL_INTERVAL:-0.5}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      CLOUD_FORWARD_TOKEN: ${CLOUD_FORWARD_TOKEN:-}
       ONBOARD_ADMIN_TOKEN: ${ONBOARD_ADMIN_TOKEN}
       MCP_VISION_MODEL: ${MCP_VISION_MODEL:-}
       MCP_VISION_CONF: /etc/private-llm/vision/config.json

@@ -105,6 +105,8 @@
     { group: '资源', items: [
       { key: 'sites', title: '站点与公钥', file: 'sites.html', admin: true,
         icon: icon('<circle cx="4.6" cy="4.6" r="2.4"/><circle cx="11.4" cy="11.4" r="2.4"/><path d="M6.4 6.4l3.2 3.2"/><path d="M2.4 11.4h2.8M11.4 1.8v2.8"/>') },
+      { key: 'cloud', title: '云端账号', file: 'cloud.html', admin: true,
+        icon: icon('<path d="M3 12h10a2.5 2.5 0 0 0 0-5 4.5 4.5 0 0 0-8.5-1A3 3 0 0 0 3 12z"/>') },
       { key: 'groups', title: '分组', file: 'groups.html', admin: true,
         icon: icon('<rect x="1.8" y="3.4" width="7.4" height="7.4" rx="1.2"/><rect x="6.8" y="6" width="7.4" height="7.4" rx="1.2"/>') },
       { key: 'models', title: '模型与别名', file: 'models.html', admin: true,
