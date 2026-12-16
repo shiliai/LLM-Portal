@@ -11,15 +11,15 @@ import native
 
 def test_native_authorization_limits_and_expiration():
     base = {'models': ['gpt'], 'metadata': {'group': 'team'}}
-    assert native.authorized(base, 'gpt')
-    for field, value in [('blocked', True), ('is_disabled', True), ('max_budget', 1), ('rpm_limit', 1), ('team_id', 'team'), ('expires', '2000-01-01T00:00:00Z')]:
+    assert native.authorized({**base, 'budget_reset_at': '2030-01-01T00:00:00Z', 'soft_budget_cooldown': False}, 'gpt')
+    for field, value in [('blocked', True), ('is_disabled', True), ('max_budget', 1), ('soft_budget_cooldown', True), ('rpm_limit', 1), ('team_id', 'team'), ('expires', '2000-01-01T00:00:00Z')]:
         assert not native.authorized({**base, field: value}, 'gpt')
     assert not native.authorized(base, 'other')
     assert not native.authorized({**base, 'expires': 'bad'}, 'gpt')
 
 
 def test_native_body_preserves_and_checks_duplicates():
-    raw = b'{ "other": {"x": 4}, "model" : "alias", "stream": true }'
+    raw = b' \r\n { "other": {"x": 4}, "model" : "alias", "stream": true }'
     name, text, start, end = native.model_body(raw)
     assert name == 'alias'
     assert (text[:start] + json.dumps('upstream') + text[end:]).encode() == raw.replace(b'"alias"', b'"upstream"')
@@ -52,7 +52,7 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
             calls.append(req)
             if req.url.params.get('fail'):
                 return httpx.Response(429, stream=BytesStream(b'provider-secret virtual-secret'), headers={'content-type': 'text/plain'})
-            return httpx.Response(200, stream=BytesStream(b'data: {"usage":{"input_tokens":4,"output_tokens":7}}\n\ndata: [DONE]\n\n'), headers={'content-type': 'text/event-stream'})
+            return httpx.Response(200, stream=BytesStream(b'data: {"usage":{"input_tokens":4,"output_tokens":7}}\n\ndata: [DONE]\n\n'), headers={'content-type': 'text/event-stream', 'x-request-id': 'req-1', 'request-id': 'req-2', 'retry-after': '2', 'x-ratelimit-remaining-requests': '12'})
         def factory(**kw):
             assert kw['proxy'] == 'http://proxy:1234'
             return real_client(transport=httpx.MockTransport(handler))
@@ -61,11 +61,16 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
         app = Starlette(routes=[Route('/native/v1/{path:path}', endpoint, methods=['POST'])])
         async with real_client(transport=httpx.ASGITransport(app=app), base_url='http://local') as client:
             monkeypatch.setattr(native.httpx, 'AsyncClient', factory)
-            headers = {'authorization': 'Bearer virtual-secret', 'content-type': 'application/json'}
+            headers = {'authorization': 'Bearer virtual-secret', 'content-type': 'application/json', 'OpenAI-Beta': 'assistants=v2', 'Idempotency-Key': 'idem', 'X-Client-Request-Id': 'client-req'}
             response = await client.post('/native/v1/chat/completions?trace=yes', headers=headers, content=b'{ "model" : "alias" }')
             assert response.status_code == 200 and response.text.endswith('data: [DONE]\n\n')
             assert calls[0].url.params['trace'] == 'yes' and calls[0].headers['authorization'] == 'Bearer provider-secret'
             assert calls[0].content == b'{ "model" : "gpt-real" }'
+            assert calls[0].headers['openai-beta'] == 'assistants=v2'
+            assert calls[0].headers['idempotency-key'] == 'idem'
+            assert calls[0].headers['x-client-request-id'] == 'client-req'
+            assert response.headers['x-request-id'] == 'req-1' and response.headers['request-id'] == 'req-2'
+            assert response.headers['retry-after'] == '2' and response.headers['x-ratelimit-remaining-requests'] == '12'
             response = await client.post('/native/v1/chat/completions?fail=1', headers=headers, content=b'{"model":"alias"}')
             assert response.status_code == 429 and response.text == '[redacted] [redacted]'
             response = await client.post('/native/v1/chat/completions?api_key=evil', headers=headers, content=b'{"model":"alias"}')

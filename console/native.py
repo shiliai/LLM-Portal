@@ -13,7 +13,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 PATHS = {"chat/completions": "openai", "completions": "openai", "responses": "openai",
          "embeddings": "openai", "messages": "anthropic", "messages/count_tokens": "anthropic"}
-HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "openai-organization", "openai-project"}
+HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "openai-organization", "openai-project", "openai-beta", "idempotency-key", "x-client-request-id"}
 TARGETS = {"openai": "https://api.openai.com", "anthropic": "https://api.anthropic.com"}
 
 
@@ -30,7 +30,9 @@ def authorized(info, model):
             return False
     for field, value in info.items():
         name = field.lower()
-        if ("budget" in name or name.endswith("_limit") or name in {"max_parallel_requests", "allowed_model_region"}) and value not in (None, {}, []):
+        if name == "soft_budget_cooldown" and value in (False, None):
+            continue
+        if name != "budget_reset_at" and ("budget" in name or name.endswith("_limit") or name in {"max_parallel_requests", "allowed_model_region"}) and value not in (None, {}, []):
             return False
     expiry = info.get("expires")
     if expiry:
@@ -59,7 +61,7 @@ def model_body(body):
     if not isinstance(obj, dict) or not isinstance(obj.get("model"), str) or not obj["model"]:
         raise ValueError("missing model")
     decoder = json.JSONDecoder()
-    pos = 1
+    pos = len(text) - len(text.lstrip()) + 1
     while True:
         while text[pos].isspace() or text[pos] == ',': pos += 1
         key, pos = decoder.raw_decode(text, pos)
@@ -178,7 +180,10 @@ async def native(request, console):
         update_db(dbpath, ident, 502, int((time.monotonic()-started)*1000), tokens)
         return err('upstream connection failed', 502)
     status = upstream_response.status_code
-    safe_headers = {k: v for k, v in upstream_response.headers.items() if k.lower() in {'content-type', 'cache-control', 'content-encoding'}}
+    safe_headers = {k: v for k, v in upstream_response.headers.items()
+                    if (k.lower() in {'content-type', 'cache-control', 'content-encoding', 'request-id', 'x-request-id', 'retry-after'}
+                        or k.lower().startswith(('x-ratelimit-', 'ratelimit-', 'x-rate-limit-', 'rate-limit-')))
+                    and account['key'] not in v and key not in v}
     if 300 <= status < 400:
         await upstream_response.aclose(); await client.aclose()
         update_db(dbpath, ident, 502, int((time.monotonic()-started)*1000), tokens)
