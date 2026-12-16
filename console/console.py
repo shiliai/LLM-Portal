@@ -3281,7 +3281,7 @@ async def api_keys_update(request: Request) -> Response:
     if "models" in body:
         models = body["models"]
         if not isinstance(models, list) or any(
-            not isinstance(m, str) or not CLOUD_MODEL_RE.fullmatch(m) for m in models
+            not isinstance(m, str) or not MODEL_RE.fullmatch(m) for m in models
         ):
             return jerr("bad models list", 400)
         payload["models"] = models
