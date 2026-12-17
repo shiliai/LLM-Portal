@@ -1,0 +1,10 @@
+# Overlay for a worker that should not run the DCGM exporter (its ~0.4 GiB RSS
+# is not bounded by GOMEMLIMIT and comes out of the serving memory). Use after
+# docker-compose.worker.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.worker.yml -f docker-compose.no-dcgm.yml up -d
+services:
+  dcgm-exporter:
+    profiles: ["dcgm"]   # not started unless --profile dcgm is given
+  vmagent:
+    volumes:
+      - ./prometheus-node-only.yml:/etc/vmagent/prometheus.yml:ro

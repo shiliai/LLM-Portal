@@ -1,0 +1,7 @@
+# Overlay for a TensorFold worker (rank 1, no HTTP inference server):
+#   docker compose -f docker-compose.yml -f docker-compose.worker.yml up -d
+# Set LLM_METRICS_PORT=disabled in .env; the worker config scrapes no llm job.
+services:
+  vmagent:
+    volumes:
+      - ./prometheus-worker.yml:/etc/vmagent/prometheus.yml:ro
