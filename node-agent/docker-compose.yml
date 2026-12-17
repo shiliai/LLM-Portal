@@ -8,6 +8,9 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: utility
+      # The exporter is a Go program that otherwise grows to ~0.5 GiB RSS. On
+      # GB10 that comes out of the same unified memory the model serves from.
+      GOMEMLIMIT: ${DCGM_GOMEMLIMIT:-128MiB}
     cap_add:
       - SYS_ADMIN
     network_mode: host
@@ -21,6 +24,28 @@ services:
     # Exporter is scraped locally by vmagent; do not expose its unauthenticated
     # HTTP endpoint on the WireGuard/LAN interfaces.
     command: ["-a", "127.0.0.1:9400"]
+
+  # Host memory, memory pressure, load and root-filesystem usage. A GB10 serves
+  # with a few GiB of headroom over its memguard floor, so MemAvailable is the
+  # series that warns before a kill; a full root filesystem has also stalled a
+  # worker. Only these collectors run, so the series count stays small.
+  node-exporter:
+    image: quay.io/prometheus/node-exporter:v1.13.1
+    container_name: private-llm-node-exporter
+    restart: unless-stopped
+    network_mode: host
+    pid: host
+    volumes:
+      - /:/host:ro,rslave
+    command:
+      - --path.rootfs=/host
+      - --web.listen-address=127.0.0.1:9100
+      - --collector.disable-defaults
+      - --collector.meminfo
+      - --collector.pressure
+      - --collector.loadavg
+      - --collector.filesystem
+      - --collector.filesystem.mount-points-include=^/$
 
   vmagent:
     image: victoriametrics/vmagent:v1.127.0
@@ -37,7 +62,13 @@ services:
       - -remoteWrite.url=${VM_REMOTE_WRITE_URL:?set VM_REMOTE_WRITE_URL}
       - -remoteWrite.tmpDataPath=/vmagent-data
       - -remoteWrite.maxDiskUsagePerURL=2GB
-      - -httpListenAddr=127.0.0.1:8429
+      # A head that relays for a worker without its own WireGuard tunnel adds
+      # its point-to-point fabric address here, e.g.
+      # 127.0.0.1:8429,192.168.192.200:8429; the worker then remote-writes to
+      # http://<head fabric address>:8429/api/v1/write. Pushed samples keep the
+      # worker's own site/instance labels: external_labels apply only to what
+      # this vmagent scrapes itself.
+      - -httpListenAddr=${VMAGENT_LISTEN_ADDR:-127.0.0.1:8429}
     volumes:
       - ./prometheus.yml:/etc/vmagent/prometheus.yml:ro
       - vmagent-data:/vmagent-data

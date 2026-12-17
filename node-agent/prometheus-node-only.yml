@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  external_labels:
+    site: "%{SITE_NAME}"
+    instance: "%{NODE_INSTANCE}"
+
+# Worker without the DCGM exporter (docker-compose.no-dcgm.yml): host
+# telemetry only.
+scrape_configs:
+  - job_name: node
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:9100"]

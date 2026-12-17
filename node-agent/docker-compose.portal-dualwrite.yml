@@ -1,0 +1,14 @@
+# Overlay: also send a copy to the nasubuntu Portal VictoriaMetrics
+# (PORTAL_REMOTE_WRITE_URL) beside VM_REMOTE_WRITE_URL. A head that relays for
+# its worker forwards the worker's samples to both, so the worker itself
+# writes only to the head and does not use this overlay.
+#   docker compose -f docker-compose.yml -f docker-compose.portal-dualwrite.yml up -d
+services:
+  vmagent:
+    command:
+      - -promscrape.config=/etc/vmagent/prometheus.yml
+      - -remoteWrite.url=${VM_REMOTE_WRITE_URL:?set VM_REMOTE_WRITE_URL}
+      - -remoteWrite.url=${PORTAL_REMOTE_WRITE_URL:?set PORTAL_REMOTE_WRITE_URL}
+      - -remoteWrite.tmpDataPath=/vmagent-data
+      - -remoteWrite.maxDiskUsagePerURL=2GB
+      - -httpListenAddr=${VMAGENT_LISTEN_ADDR:-127.0.0.1:8429}
