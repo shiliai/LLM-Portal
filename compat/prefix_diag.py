@@ -72,19 +72,23 @@ class _Snapshot:
 
 
 class PrefixTracker:
-    """每个 key 保留最近 `per_key` 条请求的消息指纹；最多跟踪 `max_keys` 个 key（LRU）。"""
+    """按凭证、协议和模型别名隔离历史；所有分组共用 max_keys 个 LRU 槽位。"""
 
     def __init__(self, max_keys: int = 256, per_key: int = 8):
         self.max_keys = max_keys
         self.per_key = per_key
-        self._by_key: OrderedDict[str, list[_Snapshot]] = OrderedDict()
+        self._by_key: OrderedDict[tuple[str, str, str], list[_Snapshot]] = OrderedDict()
 
     def observe(self, key_hash: str, body: dict[str, Any], proto: str) -> dict[str, Any] | None:
         """记录本次请求；若相对最相似的上一条发生中途改写，返回诊断字典。"""
         if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
             return None
+        model = body.get("model", "")
+        if not isinstance(model, str):
+            return None
+        scope = (key_hash, proto, model)
         snap = _Snapshot(body, proto)
-        history = self._by_key.pop(key_hash, [])
+        history = self._by_key.pop(scope, [])
         best, best_common = None, -1
         for prev in history:
             c = snap.common(prev)
@@ -116,7 +120,7 @@ class PrefixTracker:
                 report.update(role_prev=best.roles[i], role_new=None, fields_changed=["<removed>"])
         history.insert(0, snap)
         del history[self.per_key:]
-        self._by_key[key_hash] = history
+        self._by_key[scope] = history
         while len(self._by_key) > self.max_keys:
             self._by_key.popitem(last=False)
         return report
