@@ -148,6 +148,17 @@ def test_diag_separates_conversations_and_keys():
     assert t.observe("k", _conv(["a" * 10, "b" * 10, "c"]), "openai") is None
 
 
+def test_diag_scopes_history_by_model_and_protocol():
+    tracker = PrefixTracker(max_keys=3, per_key=1)
+    tracker.observe("k", _conv(["original"]), "openai")
+    changed = _conv(["changed"])
+    assert tracker.observe("k", dict(changed, model="FA-m"), "openai") is None
+    assert tracker.observe("k", changed, "anthropic") is None
+    assert tracker.observe("k", changed, "openai")["kind"] == "rewrite"
+    tracker.observe("k", dict(changed, model="other"), "openai")
+    assert tracker.observe("k", dict(_conv(["new"]), model="FA-m"), "openai") is None
+
+
 def test_diag_reports_tools_change():
     t = PrefixTracker()
     body = _conv(["a"])
