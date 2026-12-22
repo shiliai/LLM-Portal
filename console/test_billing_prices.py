@@ -60,3 +60,14 @@ def test_unknown_costs_are_rejected(tmp_path):
         reserve_cost(None, 'openai', '/v1/responses', {'model': 'm', 'input': 'x'})
     with pytest.raises(ValueError):
         actual_cost(p, 'anthropic', {'input_tokens': 1, 'output_tokens': 1, 'cache_creation': {'ephemeral_1h_input_tokens': 1}})
+
+
+def test_billing_native_common_fields_and_zero_nested_usage():
+    p = {'input': '1', 'output': '2', 'cache_read': '0.5', 'cache_write': '1', 'context': 100, 'max_output': 10}
+    payload = {'model': 'm', 'input': [{'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'hello'}]}], 'include': ['reasoning.encrypted_content'], 'stream': True, 'tools': [{'type': 'function', 'name': 'f', 'parameters': {}}], 'parallel_tool_calls': True}
+    assert reserve_cost(p, 'openai', '/v1/responses', payload) > 0
+    usage = {'input_tokens': 8, 'input_tokens_details': {'cache_write_tokens': 0, 'cache_write_tokens_details': {'ttl_12h_tokens': 0, 'ttl_30m_tokens': 0}, 'cached_tokens': 0}, 'output_tokens': 5, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 13}
+    assert actual_cost(p, 'openai', usage)[0] > 0
+    usage['input_tokens_details']['cache_write_tokens_details']['ttl_12h_tokens'] = 1
+    with pytest.raises(ValueError): actual_cost(p, 'openai', usage)
+    with pytest.raises(ValueError): reserve_cost(p, 'openai', '/v1/responses', {**payload, 'tools': [{'type': 'web_search'}]})

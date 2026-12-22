@@ -103,3 +103,35 @@ def test_native_forward_permissions_stream_errors_and_usage(tmp_path, monkeypatc
         assert reservations[1][2] == ('frozen', {}, 'upstream_error')
         assert reservations[2][2] == ('settled', {'input_tokens': 4, 'output_tokens': 7}, 'complete')
     asyncio.run(run())
+
+
+def test_native_models_authorization_pagination_and_proxy(tmp_path):
+    async def run():
+        accounts = [
+            {'enabled': True, 'provider': 'anthropic', 'groups': ['team'], 'models': [{'name': 'a'}, {'name': 'b'}, {'name': 'c'}], 'key': 'secret'},
+            {'enabled': True, 'provider': 'openai', 'groups': ['team'], 'models': [{'name': 'open'}], 'key': 'secret'},
+            {'enabled': True, 'provider': 'anthropic', 'groups': ['other'], 'models': [{'name': 'hidden'}], 'key': 'secret'},
+        ]
+        info = {'models': ['a', 'b', 'open'], 'metadata': {'group': 'team'}}
+        async def ll(method, path, **kwargs): return (200, {'data': []}) if path == '/model/info' else (200, {'info': info})
+        console = SimpleNamespace(LITELLM_MASTER_KEY='master', ll_json=ll, _cloud_store=SimpleNamespace(all=lambda: accounts), STATE_DIR=tmp_path, cloud_account_proxy_url=lambda a: None, cloud_owns_dep=lambda a, d: False)
+        async def endpoint(req): return await native.native(req, console)
+        app = Starlette(routes=[Route('/native/v1/{path:path}', endpoint, methods=['GET'])])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://local') as client:
+            r = await client.get('/native/v1/models?limit=1', headers={'x-api-key': 'virtual'})
+            assert r.status_code == 200 and r.json()['data'][0]['id'] == 'a' and r.json()['has_more']
+            r = await client.get('/native/v1/models?after_id=a&limit=1', headers={'x-api-key': 'virtual'})
+            assert [m['id'] for m in r.json()['data']] == ['b'] and not r.json()['has_more']
+            r = await client.get('/native/v1/models', headers={'Authorization': 'Bearer virtual'})
+            assert [m['id'] for m in r.json()['data']] == ['open'] and r.json()['object'] == 'list'
+            r = await client.get('/native/v1/models?api_key=secret', headers={'x-api-key': 'virtual'})
+            assert r.status_code == 400
+            def fail(a): raise ValueError('private')
+            console.cloud_account_proxy_url = fail
+            assert (await client.get('/native/v1/models', headers={'x-api-key': 'virtual'})).status_code == 503
+        import sqlite3
+        with sqlite3.connect(tmp_path / 'native-usage.db') as db:
+            events = db.execute('select path,model,status,reason from native_events').fetchall()
+        assert events[-1] == ('/native/v1/models', '', 503, 'proxy unavailable')
+        assert 'secret' not in str(events) and 'virtual' not in str(events)
+    asyncio.run(run())

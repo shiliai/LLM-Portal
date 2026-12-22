@@ -1586,6 +1586,19 @@
       Object.values(charts).forEach(function (c) { if (!c.isDisposed()) c.resize(); });
     });
 
+    // Recent native request outcomes contain no payload or credentials.
+    (async function () {
+      try {
+        var data = await window.pfApi('GET', '/native/usage');
+        var section = document.createElement('section');
+        var title = document.createElement('h2'); title.textContent = '原生接口最近请求'; section.appendChild(title);
+        var rows = document.createElement('pre');
+        rows.textContent = (data.events || []).slice(0, 50).map(function (e) {
+          return new Date(e.timestamp * 1000).toLocaleString() + '  ' + e.path + '  ' + (e.model || '—') + '  ' + e.status + '  ' + (e.reason || '');
+        }).join('\n') || '暂无记录';
+        section.appendChild(rows); (document.querySelector('main') || document.body).appendChild(section);
+      } catch (_) { /* Other usage panels remain available. */ }
+    })();
     loadSummary();
     renderRecTable();
   });

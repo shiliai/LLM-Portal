@@ -4135,7 +4135,7 @@ async def api_native_usage(request):
 
 api_routes = [
     Route("/console/api/billing/{op}", api_billing, methods=["GET", "POST"]),
-    Route("/native/v1/{path:path}", api_native, methods=["POST"]),
+    Route("/native/v1/{path:path}", api_native, methods=["GET", "POST"]),
     Route("/console/api/native/usage", api_native_usage, methods=["GET"]),
     Route("/internal/cloud/{ident}/v1/{path:path}", internal_cloud, methods=["GET", "POST"]),
     Route("/console/api/cloud/proxies", api_cloud_proxies, methods=["GET", "POST"]),
