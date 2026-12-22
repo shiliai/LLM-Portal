@@ -19,8 +19,15 @@ def reserve(service, account, path, body):
         if ticket is None or not callable(getattr(ticket, 'finish', None)):
             return None, JSONResponse({'error': 'billing unavailable'}, status_code=503)
         return ticket, None
-    except ValueError:
-        return None, JSONResponse({'error': 'billing authorization failed'}, status_code=402)
+    except ValueError as exc:
+        message = str(exc)
+        if message == 'unknown account':
+            return None, JSONResponse({'error': 'account budget not configured', 'reason': 'budget_unconfigured'}, status_code=402)
+        if message == 'insufficient available budget':
+            return None, JSONResponse({'error': 'insufficient available budget', 'reason': 'insufficient_budget'}, status_code=402)
+        if message in {'model price unavailable', 'missing price', 'missing cache read price', 'missing cache write price', 'unpriced request'}:
+            return None, JSONResponse({'error': 'model pricing unavailable', 'reason': 'missing_price'}, status_code=422)
+        return None, JSONResponse({'error': 'unsupported or invalid billing request parameters', 'reason': 'unsupported_parameters'}, status_code=400)
     except Exception:
         return None, JSONResponse({'error': 'billing unavailable'}, status_code=503)
 

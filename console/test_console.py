@@ -2265,7 +2265,7 @@ def test_billing_gateway_internal_cloud_reservation_and_settlement(console, monk
         def reserve(self, *args): raise ValueError('private')
     monkeypatch.setattr(console, 'billing', Denied())
     result = client.post(f'/internal/cloud/{ident}/v1/chat/completions', headers=headers, content=b'{}')
-    assert result.status_code == 402 and 'private' not in result.text and len(forwarded) == 3
+    assert result.status_code == 400 and 'private' not in result.text and len(forwarded) == 3
     monkeypatch.delattr(console, 'billing')
     result = client.post(f'/internal/cloud/{ident}/v1/chat/completions', headers=headers, content=b'{}')
     assert result.status_code == 503 and len(forwarded) == 3
@@ -2307,7 +2307,7 @@ def test_billing_gateway_native_route_reserves_rewritten_model(console, monkeypa
         def reserve(self, *args): raise ValueError('private')
     monkeypatch.setattr(console, 'billing', Denied())
     response = client.post('/native/v1/responses', headers={'Authorization': 'Bearer virtual-key'}, content=b'{"model":"alias"}')
-    assert response.status_code == 402 and 'private' not in response.text
+    assert response.status_code == 400 and 'private' not in response.text
     monkeypatch.delattr(console, 'billing')
     response = client.post('/native/v1/responses', headers={'Authorization': 'Bearer virtual-key'}, content=b'{"model":"alias"}')
     assert response.status_code == 503 and len(records) == 1

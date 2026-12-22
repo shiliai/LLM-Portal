@@ -147,7 +147,7 @@ def _text_only(value):
     if isinstance(value, list):
         return all(_text_only(v) for v in value)
     if isinstance(value, dict):
-        if value.get('type') not in (None, 'text', 'input_text', 'output_text'):
+        if value.get('type') not in (None, 'text', 'input_text', 'output_text', 'message'):
             return False
         if 'cache_control' in value and value['cache_control'] != {'type': 'ephemeral'}:
             return False
@@ -158,13 +158,22 @@ def _text_only(value):
 def reserve_cost(price, provider, path, payload):
     p = _snapshot(price)
     allowed = {
-        ('openai', '/v1/chat/completions'): {'model','messages','max_tokens','max_completion_tokens','temperature','top_p','n','stream','stream_options','stop','seed','presence_penalty','frequency_penalty','logit_bias','user','response_format','reasoning_effort','store','metadata'},
-        ('openai', '/v1/responses'): {'model','input','instructions','max_output_tokens','temperature','top_p','stream','store','metadata','reasoning','text','previous_response_id','truncation'},
+        ('openai', '/v1/chat/completions'): {'model','messages','max_tokens','max_completion_tokens','temperature','top_p','n','stream','stream_options','stop','seed','presence_penalty','frequency_penalty','logit_bias','user','response_format','reasoning_effort','store','metadata','tools','tool_choice','parallel_tool_calls','service_tier','safety_identifier','prompt_cache_key'},
+        ('openai', '/v1/responses'): {'model','input','instructions','max_output_tokens','temperature','top_p','stream','store','metadata','reasoning','text','previous_response_id','truncation','tools','tool_choice','parallel_tool_calls','service_tier','safety_identifier','prompt_cache_key','include'},
         ('anthropic', '/v1/messages'): {'model','messages','system','max_tokens','temperature','top_p','top_k','stop_sequences','stream','metadata','thinking'},
     }
     keys = allowed.get((provider, path))
     if not keys or not isinstance(payload, dict) or set(payload) - keys or not payload.get('model'):
         raise ValueError('unsupported request')
+    if provider == 'openai':
+        tools = payload.get('tools', [])
+        if not isinstance(tools, list) or any(not isinstance(t, dict) or t.get('type') != 'function' for t in tools):
+            raise ValueError('unsupported request')
+        if payload.get('service_tier') not in (None, 'auto', 'default'):
+            raise ValueError('unsupported request')
+        include = payload.get('include')
+        if include is not None and (not isinstance(include, list) or any(x != 'reasoning.encrypted_content' for x in include)):
+            raise ValueError('unsupported request')
     if payload.get('previous_response_id') or not _text_only(payload.get('messages', payload.get('input'))) or not _text_only(payload.get('system', payload.get('instructions'))):
         raise ValueError('unsupported input')
     if provider == 'openai' and payload.get('n', 1) != 1:
@@ -202,6 +211,12 @@ def _blocks(obj):
             yield from _blocks(value)
 
 
+def _all_zero(value):
+    if isinstance(value, dict):
+        return all(_all_zero(v) for v in value.values())
+    return type(value) is int and value == 0
+
+
 def actual_cost(price, provider, usage):
     p = _snapshot(price)
     if not isinstance(usage, dict):
@@ -212,7 +227,7 @@ def actual_cost(price, provider, usage):
         if in_key not in usage or out_key not in usage:
             raise ValueError('missing usage')
         details = usage.get('input_tokens_details', usage.get('prompt_tokens_details', {})) or {}
-        if not isinstance(details, dict) or any(v for k, v in details.items() if k != 'cached_tokens'):
+        if not isinstance(details, dict) or any(not _all_zero(v) for k, v in details.items() if k != 'cached_tokens'):
             raise ValueError('unsupported input usage')
         output_details = usage.get('output_tokens_details', usage.get('completion_tokens_details', {})) or {}
         if not isinstance(output_details, dict) or any(v for k, v in output_details.items() if k not in ('reasoning_tokens', 'accepted_prediction_tokens', 'rejected_prediction_tokens')):
