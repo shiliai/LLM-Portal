@@ -21,6 +21,8 @@ def reserve(service, account, path, body):
         return ticket, None
     except ValueError as exc:
         message = str(exc)
+        if message == 'unknown account':
+            return None, JSONResponse({'error': 'account budget not configured', 'reason': 'budget_unconfigured'}, status_code=402)
         if message == 'insufficient available budget':
             return None, JSONResponse({'error': 'insufficient available budget', 'reason': 'insufficient_budget'}, status_code=402)
         if message in {'model price unavailable', 'missing price', 'missing cache read price', 'missing cache write price', 'unpriced request'}:

@@ -319,7 +319,7 @@ async def native(request, console):
         try:
             obj = json.loads(response.body)
             reason = obj.get('reason') or obj.get('error') or ''
-            allowed = {'invalid key', 'unsupported path', 'credential query parameter forbidden', 'authorization unavailable', 'invalid request body', 'key not authorized for native access', 'invalid key policy', 'account unavailable', 'model catalog unavailable', 'model unavailable', 'proxy unavailable', 'usage unavailable', 'billing unavailable', 'insufficient_budget', 'missing_price', 'unsupported_parameters', 'upstream connection failed', 'upstream redirect rejected', 'invalid pagination'}
+            allowed = {'invalid key', 'unsupported path', 'credential query parameter forbidden', 'authorization unavailable', 'invalid request body', 'key not authorized for native access', 'invalid key policy', 'account unavailable', 'model catalog unavailable', 'model unavailable', 'proxy unavailable', 'usage unavailable', 'billing unavailable', 'insufficient_budget', 'budget_unconfigured', 'missing_price', 'unsupported_parameters', 'upstream connection failed', 'upstream redirect rejected', 'invalid pagination'}
             if reason not in allowed: reason = 'upstream_error'
         except (ValueError, TypeError, AttributeError):
             reason = 'upstream_error'
