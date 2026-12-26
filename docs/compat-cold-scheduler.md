@@ -1,0 +1,81 @@
+# 本地模型冷输入调度
+
+调度作用于 compat 的 `POST /v1/chat/completions` 和 `POST /v1/messages`。列表中的名称按请求体里的公开模型别名精确匹配。只配置全部 deployment 均为本地推理的别名，并检查客户端使用的其他公开别名、Key 专有别名或批量入口。生成仍由 LiteLLM 使用原 Key、原协议和原模型处理，继续执行现有模型权限和分组路由。native、count_tokens 和未选模型沿用原路径。
+
+## 启用和已有会话迁移
+
+在 VPS Compose 的 `.env` 中设置以下参数。示例模型名应换成本地公开别名。
+
+```dotenv
+COMPAT_SCHEDULER_MODE=enforce
+COMPAT_SCHEDULER_MODELS=local-long-context
+COMPAT_SCHEDULER_OBSERVE_SECONDS=1800
+```
+
+- `off` 默认关闭。常规生成请求透明经过已有 compat 规则，显式 job 操作返回 `jobs_disabled`。
+- `observe` 透明转发生成并记录估算与已成功的前缀。显式 job 操作仍关闭。
+- `enforce` 启用准入和 job。设置 `OBSERVE_SECONDS` 后，同一 worker 先观测，计时结束后自动执行，保留刚学习的前缀。上线前按活跃会话的请求间隔决定观察时间。单独用 `observe` 启动后修改环境变量重启会清空历史，适合校准估算而非迁移活跃会话。
+
+前缀信用只来自同一凭证、模型别名和协议近期成功完成的请求，比较最长连续消息前缀。系统/开发者消息、工具或其他输入选项变化会使历史信用失效。估算以实际发送的 JSON 按 UTF‑8 字节近似 token，包含工具和图片。它会随文本分布、图片大小、模型分词器和路由变化而偏差。前缀信用保留冷计算余量，不能保证某一 deployment 的 KV 命中。分段速率按已估算命中的上下文位置积分。同步预算仍从请求进入 compat 起算，包含接收请求体、等待 LiteLLM 响应及等待有效输出。
+
+已有长会话可在观察期间完成一次请求，也可通过异步提交原文预热。异步结果成功后，相同前缀的小增量可使用普通槽。配置 `PROBE_TOKENS` 可允许执行阶段的一次有限探测，每个凭证、协议和模型在单个前缀 TTL 内最多一次，仍占重请求槽并受同一同步首响应预算。默认关闭，超过探测上限的明显冷请求不会送往 LiteLLM。重槽满时，冷长请求可异步排队，普通请求和已有前缀的小增量继续使用普通槽。
+
+## 客户端协议
+
+常规同步请求无需新增头。预计超出预算或重槽已满时返回 HTTP 400 和 `x-portal-error-code: async_required`，应改用显式异步提交。首有效输出实际超时时返回 HTTP 504 和 `first_output_timeout`。短槽满返回 HTTP 429 和 `scheduler_busy`。调度错误带 `x-should-retry: false`。OpenAI 错误码也在 `error.code`，Anthropic 保留其 error envelope 并通过响应头给出稳定的调度码。
+
+流式输出在收到内容、推理或工具名称/参数后才发出响应。空 delta、单独的角色/消息开始、仅 usage、注释和 heartbeat 都不计首有效输出。正常 SSE 开始后没有额外的 60 秒整段时限。非流式等完整协议响应。有限的 SSE 前导字节会按原顺序发出。
+
+异步操作仍 POST 到原生成路径，可用 Authorization Bearer 或 `x-api-key`。控制请求体留空。以下示例使用 OpenAI 路径和预先准备的生成 JSON。
+
+```sh
+curl -fsS "$PORTAL_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $PORTAL_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Portal-Job-Action: submit' \
+  -H 'Idempotency-Key: request-unique-id' \
+  --data-binary @request.json
+
+curl -fsS -X POST "$PORTAL_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $PORTAL_KEY" \
+  -H 'X-Portal-Job-Action: status' \
+  -H "X-Portal-Job-Id: $JOB_ID"
+
+curl -fsS -X POST "$PORTAL_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $PORTAL_KEY" \
+  -H 'X-Portal-Job-Action: result' \
+  -H "X-Portal-Job-Id: $JOB_ID"
+```
+
+- `submit` 返回 HTTP 202，JSON 为 `{"job_id":"…","status":"queued"}`，也可能已为 `running`。提交、状态读取、取回及取消以同一虚拟 Key 通过 LiteLLM `GET /v1/models` 检查模型访问，生成本身还会经过对应生成路由的鉴权及分组检查。使用别名和已有 Key 权限，后台任务不使用管理员 Key。
+- 幂等键按凭证、协议和模型隔离。相同幂等键和相同发送内容返回同一 job，包括已成功、失败或取消的 job。更改内容、query 或协议版本头时用新的幂等键，复用将返回 `idempotency_conflict`。客户端丢失 202 后可用原请求和原幂等键查回。
+- `status` 返回 `queued`、`running`、`cancelling`、`succeeded`、`failed` 或 `cancelled`。轮询间隔建议至少 2 秒。排队或运行中，`result` 返回 HTTP 202。任务完成后，`result` 返回原协议 JSON，或在原请求 `stream: true` 时回放完整 SSE。它不会订阅正在生成的流。上游 HTTP 错误可在 `result` 取回，超时、队列到期、流中断和结果达到上限等在 job 状态中有错误码。
+- 将 action 改为 `cancel` 可取消任务。排队任务释放输入；运行任务终止 compat 的后台请求并关闭到 LiteLLM 的连接，清理完成后状态转为 `cancelled`。重复取消已结束任务返回保留的终态。
+- 重启 compat、TTL 到期或请求进入另一个实例后可能返回 404。使用单 worker，并固定提交、轮询、取回和取消到同一 compat 实例。compat 只在 worker 内存保留任务、凭证和结果。异步绕过 compat 的有损上下文优化、历史图片裁剪和会话内容采集，并请求 LiteLLM 对消息日志脱敏。站点的 LiteLLM 自定义日志及引擎日志另行检查。作业大小仍受模型支持的上下文和图片上限约束。
+
+## 限额与调优
+
+所有参数都带 `COMPAT_SCHEDULER_` 前缀。
+
+| 参数 | 默认值 | 用途 |
+| --- | ---: | --- |
+| `SYNC_SECONDS` | 60 | 同步首个有效输出预算，配置最大 60 秒 |
+| `BASE_SECONDS` | 2 | 在冷计算估算中预留固定开销 |
+| `BYTES_PER_TOKEN` | 3 | 估算用 UTF‑8 字节/token，可按同分布样本校准 |
+| `RATE_SEGMENTS` | `16384:2200,131072:1800,*:1200` | 累计上下文边界及相应 token/秒，为起始估值 |
+| `PREFIX_CREDIT` / `PREFIX_TTL` | 0.97 / 900 秒 | 最近成功前缀折扣，最高 0.98；限定于近期历史 |
+| `SHORT_TOKENS` / `SHORT_SLOTS` | 8192 / 8 | 短槽新增输入上限与槽数 |
+| `LONG_SLOTS` / `PROBE_TOKENS` | 1 / 0 | 同步重请求与 async 共用并发槽；可选冷启探测输入上限 |
+| `JOB_SECONDS` / `QUEUE_SECONDS` | 1200 / 900 秒 | 独立后台执行时限与最长排队时间 |
+| `RESULT_SECONDS` | 900 秒 | 终态、结果及幂等索引的保留时间 |
+| `MAX_JOBS` / `PER_KEY` | 24 / 2 | 全部保留条目数，及每 Key 最大排队或运行数 |
+| `MAX_REQUEST_BYTES` / `MAX_RESULT_BYTES` | 12 / 8 MiB | 单条任务输入和输出保留上限 |
+| `MAX_BYTES` | 64 MiB | 单 worker 所有任务的输入、索引估算及结果字节上限 |
+
+`compat.scheduler.decision` 记录输入、公共前缀、净冷 token 和时长估算及槽位占用。有效首输出用 `compat.scheduler.first_output`，成功完成用 `compat.scheduler.complete`，后台任务另有 `compat.scheduler.job_finished` 的排队、执行及结果字节指标。指标不记录正文、Key、幂等键或任务标识。真实站点 GPU 取消和响应 P95 需从候选环境验证。
+
+## LiteLLM 与回滚
+
+仓库固定 LiteLLM 1.96.2。将 `general_settings.cancel_on_disconnect: true` 合并到站点已有的配置副本，保留其他已有参数。头前断开由 LiteLLM 的取消监视执行，已开始 SSE 由其流清理路径执行。compat 验证边界是关闭到 LiteLLM 的连接，站点引擎是否终止需从引擎侧另证。
+
+执行模式给调度请求设置请求级 Router 和 SDK 重试次数 0、关闭 fallback。启用前检查站点不存在会覆盖请求级限制的全局 `retry_policy` 或自定义插件。仅后台请求采用独立的请求级 LiteLLM timeout，Router 全局的 600 秒及重试配置继续沿用。操作前保存两站的 LiteLLM 配置副本和上一版 compat 镜像。回滚前可通知客户端停止提交，等待需要保留的任务完成并取回结果。随后将 mode 改为 `off` 并重建/重启 compat，或恢复上一版镜像。LiteLLM 配置可从预先保存的副本恢复。
