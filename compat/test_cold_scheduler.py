@@ -309,7 +309,7 @@ def control_headers(job_id, action, key=SECRET):
 
 
 @pytest.mark.parametrize("path", (OPENAI, ANTHROPIC))
-def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, path):
+def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys, path):
     async def test():
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -342,7 +342,15 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, path):
                 refused = await http.post(path, json=payload(original), headers=submit_headers(key))
                 assert refused.status_code == code
             assert not scheduler.jobs and not calls
-            req = payload(original, stream=True, tools=[{"name": "keep", "input_schema": {"type": "object"}}])
+            name = "fixture_user_tool_name"
+            schema = {"type": "object"}
+            if path == ANTHROPIC:
+                tools = [{"name": name, "input_schema": schema}]
+                choice = {"type": "any"}
+            else:
+                tools = [{"type": "function", "function": {"name": name, "parameters": schema}}]
+                choice = "required"
+            req = payload(original, stream=True, tools=tools, tool_choice=choice)
             pending = await http.post(path, json=req, headers=submit_headers())
             assert pending.status_code == 202
             job_id = pending.json()["job_id"]
@@ -366,6 +374,7 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, path):
             assert calls[0]["messages"] == req["messages"] and calls[0]["tools"] == req["tools"]
             assert calls[0]["num_retries"] == 0 and calls[0]["timeout"] == scheduler.limits.job_seconds
             assert scheduler.jobs[job_id].operation is None and scheduler.prefix.records
+            assert name not in capsys.readouterr().out
 
     asyncio.run(test())
 

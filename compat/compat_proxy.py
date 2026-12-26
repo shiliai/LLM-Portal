@@ -1010,6 +1010,8 @@ async def compat_proxy(request: Request) -> Response:
         if tc_info or sys_info or dsml_info or cap_info or budget_info or dsh_info:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if tc_info:
+                if mode != "off":
+                    tc_info.pop("to", None)
                 metric("compat.tool_choice_rewrite", endpoint=path, **tc_info)
             if sys_info:
                 metric("compat.transform", rule=US13_VERSION, endpoint=path, **sys_info)
