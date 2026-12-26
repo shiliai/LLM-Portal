@@ -7,13 +7,17 @@ import json
 import math
 import os
 import secrets
+import struct
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 MIB = 1024 * 1024
-MAX_PREFIX_MESSAGES = 1024
+# 每条消息只保留摘要和长度。按总字节淘汰，不在会话中途截断。
+ENTRY = struct.Struct("!32sI")
+PREFIX_BYTES = 16 * MIB
+PER_LANE_HISTORY = 8
 Scope = tuple[str, str, str]
 Send = Callable[[dict], Awaitable[None]]
 
@@ -52,6 +56,7 @@ class Limits:
     prefix_ttl: int = 900
     short_tokens: int = 8192
     probe_tokens: int = 0
+    history_probe_tokens: int = 0
     short_slots: int = 8
     long_slots: int = 1
     job_seconds: int = 1200
@@ -83,6 +88,7 @@ class Limits:
             prefix_ttl=number("PREFIX_TTL", 900, 1, 3600),
             short_tokens=number("SHORT_TOKENS", 8192, 1, 1000000),
             probe_tokens=number("PROBE_TOKENS", 0, 0, 1000000),
+            history_probe_tokens=number("HISTORY_PROBE_TOKENS", 0, 0, 1048576),
             short_slots=number("SHORT_SLOTS", 8, 1, 64),
             long_slots=number("LONG_SLOTS", 1, 1, 8),
             job_seconds=number("JOB_SECONDS", 1200, 1, 7200),
@@ -121,8 +127,29 @@ def token_cost(value, bytes_per_token: float) -> int:
 @dataclass(frozen=True)
 class Prompt:
     root: bytes
-    messages: tuple[tuple[bytes, int], ...]
+    messages: bytes
     tokens: int
+
+    def overlap_bytes(self, other: Prompt) -> int:
+        common = 0
+        for left, right in zip(ENTRY.iter_unpack(self.messages), ENTRY.iter_unpack(other.messages)):
+            if left != right:
+                break
+            common += left[1] + 1
+        return common
+
+    def history_probe(self, body: dict, limits: Limits) -> bytes | None:
+        # 只探测多轮流式续写，不把单条大输入或刚追加的大文件送去试算。
+        if not limits.history_probe_tokens or self.tokens > limits.history_probe_tokens:
+            return None
+        messages = body.get("messages")
+        if body.get("stream") is not True or not isinstance(messages, list) or len(messages) < 64:
+            return None
+        if sum(isinstance(m, dict) and m.get("role") == "assistant" for m in messages) < 8:
+            return None
+        if ENTRY.unpack_from(self.messages, len(self.messages) - ENTRY.size)[1] > limits.short_tokens * limits.bytes_per_token:
+            return None
+        return hashlib.sha256(self.root + self.messages[:32 * ENTRY.size]).digest()
 
 
 def prompt_from_body(body: dict, bytes_per_token: float, inline_system: bytes = b'') -> Prompt:
@@ -140,13 +167,11 @@ def prompt_from_body(body: dict, bytes_per_token: float, inline_system: bytes = 
     system = [
         m for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer")
     ]
-    entries = []
-    # Include every input field (tool arguments/results and image payloads as
-    # well as text), and bound the retained fingerprint array.
+    entries = bytearray()
     total = token_cost({key: value for key, value in body.items() if key not in output_options}, bytes_per_token)
-    for message in messages[:MAX_PREFIX_MESSAGES]:
-        entries.append((hashlib.sha256(canonical(message)).digest(), token_cost(message, bytes_per_token)))
-    return Prompt(hashlib.sha256(canonical([head, system]) + inline_system).digest(), tuple(entries), total)
+    for message in messages:
+        entries.extend(ENTRY.pack(hashlib.sha256(canonical(message)).digest(), token_cost(message, 1)))
+    return Prompt(hashlib.sha256(canonical([head, system]) + inline_system).digest(), bytes(entries), total)
 
 
 def echoed_assistant(body: dict, proto: str) -> dict | None:
@@ -164,11 +189,11 @@ def echoed_assistant(body: dict, proto: str) -> dict | None:
 
 
 def extended_prompt(prompt: Prompt, assistant: dict | None, bytes_per_token: float) -> Prompt:
-    if not assistant or len(prompt.messages) == MAX_PREFIX_MESSAGES:
+    if not assistant:
         return prompt
-    size = token_cost(assistant, bytes_per_token)
-    return Prompt(prompt.root, (*prompt.messages, (hashlib.sha256(canonical(assistant)).digest(), size)),
-                  prompt.tokens + size)
+    size = token_cost(assistant, 1)
+    return Prompt(prompt.root, prompt.messages + ENTRY.pack(hashlib.sha256(canonical(assistant)).digest(), size),
+                  prompt.tokens + math.ceil(size / bytes_per_token))
 
 
 @dataclass(frozen=True)
@@ -193,22 +218,39 @@ class PrefixHistory:
         for saved_at, observed in recent:
             if self.clock() - saved_at >= self.limits.prefix_ttl or observed.root != prompt.root:
                 continue
-            overlap = 0
-            for (expected, _), (actual, size) in zip(observed.messages, prompt.messages):
-                if expected != actual:
-                    break
-                overlap += size
-            common = max(common, overlap)
+            common = max(common, prompt.overlap_bytes(observed))
+        common = min(math.floor(common / self.limits.bytes_per_token), prompt.tokens)
         credited = min(prompt.tokens, int(common * self.limits.prefix_credit))
         return Estimate(prompt.tokens, common, prompt.tokens - credited, self.limits.seconds(prompt.tokens, credited))
 
     def success(self, scope: Scope, prompt: Prompt, assistant=None):
+        saved = extended_prompt(prompt, assistant, self.limits.bytes_per_token)
+        if len(saved.messages) > PREFIX_BYTES:
+            return
+        now = self.clock()
         recent = self.records.pop(scope, [])
-        unique = (item for item in recent if item[1] != prompt)
-        self.records[scope] = [(self.clock(), extended_prompt(prompt, assistant, self.limits.bytes_per_token)),
-                               *list(unique)[:2]]
+        # 续写替换祖先；长短会话分别保留名额，避免同 Key 的短任务冲掉长前缀。
+        keep = [(now, saved)]
+        counts = [0, 0]
+        counts[saved.tokens > self.limits.short_tokens] += 1
+        for at, old in recent:
+            lane = old.tokens > self.limits.short_tokens
+            if now - at >= self.limits.prefix_ttl or counts[lane] >= PER_LANE_HISTORY:
+                continue
+            if old.root == saved.root and saved.messages.startswith(old.messages):
+                continue
+            keep.append((at, old))
+            counts[lane] += 1
+        self.records[scope] = keep
         while len(self.records) > 128:
             self.records.popitem(last=False)
+        retained = sum(len(p.messages) for group in self.records.values() for _, p in group)
+        while retained > PREFIX_BYTES:
+            oldest = min(self.records, key=lambda key: self.records[key][-1][0])
+            group = self.records[oldest]
+            retained -= len(group.pop()[1].messages)
+            if not group:
+                del self.records[oldest]
 
 
 @dataclass
@@ -266,6 +308,7 @@ class Scheduler:
         self.enforce_at = clock() + limits.observe_seconds
         self.prefix = PrefixHistory(limits, clock)
         self.probes: OrderedDict[Scope, float] = OrderedDict()
+        self.history_probes: OrderedDict[Scope, dict[bytes, float]] = OrderedDict()
         self.jobs: dict[str, Job] = {}
         self.ids: dict[tuple[Scope, str], str] = {}
         self.retained = 0
@@ -303,7 +346,7 @@ class Scheduler:
         self.ids.clear()
         self.retained = 0
 
-    def try_sync(self, scope: Scope, estimate: Estimate, remaining: float) -> str:
+    def try_sync(self, scope: Scope, estimate: Estimate, remaining: float, history_id: bytes | None = None) -> str:
         # A recent matching prefix still carries a miss reserve in the time
         # estimate. The ordinary lane admits small additions to that prefix.
         fresh = estimate.total - estimate.common if self.limits.prefix_credit else estimate.total
@@ -311,14 +354,27 @@ class Scheduler:
         if remaining <= 0:
             return "timeout"
         if estimate.seconds > remaining:
-            probe = self.limits.probe_tokens and estimate.total <= self.limits.probe_tokens
-            last = self.probes.get(scope, -math.inf)
-            if not probe or self.clock() - last < self.limits.prefix_ttl or self.long >= self.limits.long_slots:
+            if self.long >= self.limits.long_slots:
                 return "async_required"
-            self.probes.pop(scope, None)
-            self.probes[scope] = self.clock()
-            while len(self.probes) > 512:
-                self.probes.popitem(last=False)
+            probe = self.limits.probe_tokens and estimate.total <= self.limits.probe_tokens
+            now = self.clock()
+            if history_id is not None and estimate.total <= self.limits.history_probe_tokens:
+                recent = {k: t for k, t in self.history_probes.get(scope, {}).items()
+                          if now - t < self.limits.prefix_ttl}
+                if history_id in recent or len(recent) >= 3:
+                    return "async_required"
+                recent[history_id] = now
+                self.history_probes[scope] = recent
+                self.history_probes.move_to_end(scope)
+                while len(self.history_probes) > 512:
+                    self.history_probes.popitem(last=False)
+            elif probe and now - self.probes.get(scope, -math.inf) >= self.limits.prefix_ttl:
+                self.probes[scope] = now
+                self.probes.move_to_end(scope)
+                while len(self.probes) > 512:
+                    self.probes.popitem(last=False)
+            else:
+                return "async_required"
             heavy = True
         if heavy:
             if self.long >= self.limits.long_slots:

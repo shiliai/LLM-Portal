@@ -81,6 +81,122 @@ def test_slots_budget_boundary_and_bounded_startup_probe():
     assert scheduler.try_sync(scope, Estimate(1000, 0, 1000, 61), 60) == "async_required"
 
 
+def history(n, branch="a"):
+    return {"model": MODEL, "stream": True, "messages": [
+        {"role": "assistant" if i % 2 else "user", "content": branch * (714 if i < 1024 else 841)}
+        for i in range(n)
+    ]}
+
+
+@pytest.mark.parametrize("n", [1234, 4098])
+def test_long_history_continuation_and_late_divergence(n):
+    scope = ("one", "openai", MODEL)
+    scheduler = Scheduler(replace(DEFAULT, short_tokens=24576))
+    base = prompt_from_body(history(n), 3)
+    scheduler.prefix.success(scope, base)
+    for i in range(20):
+        scheduler.prefix.success(scope, prompt_from_body(payload(str(i)), 3))
+    other = prompt_from_body(history(1300, "b"), 3)
+    scheduler.prefix.success(scope, other)
+    body = history(n + 2)
+    next_turn = prompt_from_body(body, 3)
+    estimate = scheduler.prefix.estimate(scope, next_turn)
+    assert 0 < estimate.total - estimate.common < 1000
+    scheduler.long = 1
+    assert scheduler.try_sync(scope, estimate, 59) == "short"
+    scheduler.prefix.success(scope, next_turn)
+    assert scheduler.prefix.estimate(scope, other).common > 300000
+    assert len(scheduler.prefix.records[scope]) == 10
+    body["messages"][1050]["content"] = "rewritten"
+    divergent = scheduler.prefix.estimate(scope, prompt_from_body(body, 3))
+    assert 250000 < divergent.common < 270000
+    assert scheduler.try_sync(scope, divergent, 59) == "async_required"
+    assert scheduler.prefix.estimate(scope, prompt_from_body({**body, "tools": [{"name": "x"}]}, 3)).common == 0
+
+
+def test_prefix_history_global_bytes_bound(monkeypatch):
+    import cold_scheduler as cs
+    now = [0]
+    scheduler = Scheduler(DEFAULT, clock=lambda: now[0])
+    monkeypatch.setattr(cs, "PREFIX_BYTES", cs.ENTRY.size * 5)
+    prompt = prompt_from_body(history(2), 3)
+    for i in range(3):
+        now[0] += 1
+        scheduler.prefix.success((str(i), "openai", MODEL), prompt)
+    scheduler.prefix.success(("oversized", "openai", MODEL), prompt_from_body(history(6), 3))
+    assert list(scheduler.prefix.records) == [("1", "openai", MODEL), ("2", "openai", MODEL)]
+
+
+def test_history_probe_scoped_rate_limit_and_cold_guard():
+    now = [0]
+    limits = replace(DEFAULT, history_probe_tokens=500000)
+    scheduler = Scheduler(limits, clock=lambda: now[0])
+    scope = ("one", "openai", MODEL)
+    body = history(1234)
+    prompt = prompt_from_body(body, 3)
+    estimate = scheduler.prefix.estimate(scope, prompt)
+    fingerprint = prompt.history_probe(body, limits)
+    assert fingerprint and prompt.history_probe(body, DEFAULT) is None
+    assert not prompt.history_probe({**body, "stream": False}, limits)
+    assert not prompt.history_probe(body, replace(limits, history_probe_tokens=300000))
+    for cold in [payload("x" * 900000, stream=True), history(10),
+                 {**body, "messages": body["messages"] + [payload("x"*30000)["messages"][0]]}]:
+        assert not prompt_from_body(cold, 3).history_probe(cold, limits)
+    scheduler.long = 1
+    assert scheduler.try_sync(scope, estimate, 59, fingerprint) == "async_required"
+    scheduler.long = 0
+    for branch in "abc":
+        variant = history(1236, branch)
+        ident = prompt_from_body(variant, 3).history_probe(variant, limits)
+        assert scheduler.try_sync(scope, estimate, 59, ident) == "long"
+        scheduler.release("long")
+        assert scheduler.try_sync(scope, estimate, 59, ident) == "async_required"
+    assert scheduler.try_sync(scope, estimate, 59, fingerprint) == "async_required"
+    assert scheduler.try_sync(scope, estimate, 59, b"fourth") == "async_required"
+    now[0] += limits.prefix_ttl
+    assert scheduler.try_sync(scope, estimate, 59, fingerprint) == "long"
+
+
+def test_history_probe_timeout_does_not_learn_or_retry(monkeypatch):
+    async def test():
+        calls = []
+
+        async def upstream(req):
+            calls.append(1)
+            await asyncio.sleep(5)
+
+        async with gateway(monkeypatch, upstream, history_probe_tokens=500000,
+                           sync_seconds=0.2) as (http, scheduler, _):
+            response = await http.post(OPENAI, json=history(64), headers=HEADERS)
+            assert response.status_code == 504 and not scheduler.prefix.records
+            assert scheduler.long == 0
+            repeat = await http.post(OPENAI, json=history(66), headers=HEADERS)
+            assert repeat.status_code == 400 and calls == [1]
+
+    asyncio.run(test())
+
+
+def test_streaming_history_probe_learns_only_after_success(monkeypatch):
+    async def test():
+        calls = []
+
+        async def upstream(req):
+            calls.append(len(json.loads(req.content)["messages"]))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=OPENAI_FIRST + OPENAI_DONE)
+
+        async with gateway(monkeypatch, upstream, history_probe_tokens=700000) as (http, scheduler, _):
+            cold = await http.post(OPENAI, json=payload("a" * 900000, stream=True), headers=HEADERS)
+            assert cold.status_code == 400 and not calls
+            r = await http.post(OPENAI, json=history(1234), headers=HEADERS)
+            assert r.status_code == 200 and scheduler.prefix.records
+            scheduler.long = 1
+            r = await http.post(OPENAI, json=history(1236), headers=HEADERS)
+            assert r.status_code == 200 and calls == [1234, 1236]
+
+    asyncio.run(test())
+
+
 @asynccontextmanager
 async def gateway(monkeypatch, upstream, **config):
     scheduler = Scheduler(replace(DEFAULT, **config))
