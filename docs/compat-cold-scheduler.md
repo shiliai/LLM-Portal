@@ -24,7 +24,7 @@ COMPAT_SCHEDULER_OBSERVE_SECONDS=1800
 
 常规同步请求无需新增头。预计超出预算或重槽已满时返回 HTTP 400 和 `x-portal-error-code: async_required`，应改用显式异步提交。首有效输出实际超时时返回 HTTP 504 和 `first_output_timeout`。短槽满返回 HTTP 429 和 `scheduler_busy`。调度错误带 `x-should-retry: false`。OpenAI 错误码也在 `error.code`，Anthropic 保留其 error envelope 并通过响应头给出稳定的调度码。
 
-流式输出在收到内容、推理或工具名称/参数后才发出响应。空 delta、单独的角色/消息开始、仅 usage、注释和 heartbeat 都不计首有效输出。正常 SSE 开始后没有额外的 60 秒整段时限。非流式等完整协议响应。有限的 SSE 前导字节会按原顺序发出。
+流式输出在收到内容、推理或工具名称/参数后才发出响应。空 delta、单独的角色/消息开始、仅 usage、注释和 heartbeat 都不计首有效输出。正常 SSE 开始后没有额外的 60 秒整段时限。非流式等完整协议响应。合法的空完成会原样返回，但不计有效输出或前缀信用。有限的 SSE 前导字节会按原顺序发出。
 
 异步操作仍 POST 到原生成路径，可用 Authorization Bearer 或 `x-api-key`。控制请求体留空。以下示例使用 OpenAI 路径和预先准备的生成 JSON。
 

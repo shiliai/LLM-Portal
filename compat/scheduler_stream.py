@@ -39,18 +39,37 @@ def completed_json(body: dict, proto: str) -> bool:
     return bool(choices) and all(isinstance(obj(choice).get("message"), dict) for choice in choices)
 
 
+def _openai_message_output(message: dict) -> bool:
+    if any(text_output(message.get(k)) for k in ("content", "reasoning_content", "reasoning", "refusal")):
+        return True
+    if text_output(obj(message.get("audio")).get("data")):
+        return True
+    if any(text_output(obj(part).get("text")) or text_output(obj(part).get("refusal"))
+           for part in items(message.get("content"))):
+        return True
+    functions = [obj(obj(call).get("function")) for call in items(message.get("tool_calls"))]
+    functions.append(obj(message.get("function_call")))
+    return any(text_output(f.get("name")) or text_output(f.get("arguments")) for f in functions)
+
+
 def _openai_output(data: dict) -> bool:
-    for choice in items(data.get("choices")):
-        delta = obj(obj(choice).get("delta"))
-        if any(text_output(delta.get(k)) for k in ("content", "reasoning_content", "reasoning", "refusal")):
-            return True
-        if text_output(obj(delta.get("audio")).get("data")):
-            return True
-        functions = [obj(obj(call).get("function")) for call in items(delta.get("tool_calls"))]
-        functions.append(obj(delta.get("function_call")))
-        if any(text_output(f.get("name")) or text_output(f.get("arguments")) for f in functions):
-            return True
-    return False
+    return any(_openai_message_output(obj(obj(choice).get("delta"))) for choice in items(data.get("choices")))
+
+
+def _anthropic_block_output(block: dict) -> bool:
+    return (
+        text_output(block.get("text"))
+        or text_output(block.get("thinking"))
+        or (block.get("type") in ("tool_use", "server_tool_use") and text_output(block.get("name")))
+        or (block.get("type") == "redacted_thinking" and text_output(block.get("data")))
+    )
+
+
+def useful_json_output(body: dict, proto: str) -> bool:
+    """Require usable material for first-output metrics and prefix credit."""
+    if proto == "anthropic":
+        return any(_anthropic_block_output(obj(block)) for block in items(body.get("content")))
+    return any(_openai_message_output(obj(obj(choice).get("message"))) for choice in items(body.get("choices")))
 
 
 def _anthropic_output(data: dict) -> bool:
@@ -59,9 +78,7 @@ def _anthropic_output(data: dict) -> bool:
         delta = obj(data.get("delta"))
         return any(text_output(delta.get(k)) for k in ("text", "thinking", "partial_json"))
     if kind == "content_block_start":
-        block = obj(data.get("content_block"))
-        return (text_output(block.get("text")) or text_output(block.get("thinking"))
-                or (block.get("type") == "tool_use" and text_output(block.get("name"))))
+        return _anthropic_block_output(obj(data.get("content_block")))
     return False
 
 

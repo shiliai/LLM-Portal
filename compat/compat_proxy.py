@@ -67,14 +67,14 @@ try:
     from cold_scheduler import (JobError, Limits, Scheduler, canonical, echoed_assistant,
                                 prompt_from_body)
     from scheduler_stream import (DisconnectAwareResponse, SSE_START_BYTES, StreamProgress,
-                                  completed_json, json_object)
+                                  completed_json, json_object, useful_json_output)
 except ModuleNotFoundError:  # local package import from the repository root
     from compat.dsh_prune import DshPruneConfig, apply_dsh_prune
     from compat.prefix_diag import PrefixTracker
     from compat.cold_scheduler import (JobError, Limits, Scheduler, canonical, echoed_assistant,
                                        prompt_from_body)
     from compat.scheduler_stream import (DisconnectAwareResponse, SSE_START_BYTES, StreamProgress,
-                                         completed_json, json_object)
+                                         completed_json, json_object, useful_json_output)
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
@@ -679,10 +679,11 @@ class SchedulerObservation:
         self.mark("first_output")
 
     def complete_json(self, body: dict | None) -> bool:
-        if body is None or not completed_json(body, self.scope[1]):
+        if not isinstance(body, dict) or not completed_json(body, self.scope[1]):
             return False
-        self.first()
-        self.success(body)
+        if useful_json_output(body, self.scope[1]):
+            self.first()
+            self.success(body)
         return True
 
     def success(self, body=None):
@@ -866,13 +867,15 @@ async def execute_scheduled(send, url, content, headers, additions, wants_stream
                                                "LiteLLM returned no usable completion.")
                     return False
                 first_budget.reschedule(None)
-                if success:
+                useful = success and useful_json_output(value, proto)
+                if useful:
                     observation.first()
+                if success:
                     LIVE_REQUESTS.usage(live_id, value)
                     if proto == "openai" and normalize_dsml_response(value):
                         data = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
                 await emit_response(send, status, response_headers, bytes(data))
-                if success:
+                if useful:
                     observation.success(value)
                 return success
             if content_type != "text/event-stream":

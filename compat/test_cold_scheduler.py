@@ -517,3 +517,39 @@ def test_million_estimate_recent_followup_uses_free_short_lane():
     scheduler.long = limits.long_slots
     assert warm.seconds <= 30 and warm.cold > 30000
     assert scheduler.try_sync(scope, warm, 60) == "short"
+
+
+@pytest.mark.parametrize(("path", "empty", "useful"), [
+    (OPENAI, {"choices": [{"message": {}, "finish_reason": "length"}]},
+     {"choices": [{"message": {"refusal": "I can't provide that."}, "finish_reason": "stop"}]}),
+    (OPENAI, {"choices": [{"message": {"content": "  ", "tool_calls": [{"id": "call"}]}}]},
+     {"choices": [{"message": {"tool_calls": [{"function": {"name": "get_data"}}]}}]}),
+    (ANTHROPIC, {"type": "message", "content": [], "stop_reason": "max_tokens"},
+     {"type": "message", "content": [{"type": "thinking", "thinking": "reasoning"}]}),
+    (ANTHROPIC, {"type": "message", "content": [{"type": "text", "text": " "}]},
+     {"type": "message", "content": [{"type": "tool_use", "name": "get_data", "input": {}}]}),
+])
+@pytest.mark.parametrize("mode", ["enforce", "observe"])
+def test_empty_complete_json_preserves_protocol_without_prefix_credit(monkeypatch, capsys, path, empty, useful, mode):
+    async def test():
+        replies = iter((empty, useful))
+
+        async def chunks(body):
+            yield json.dumps(body).encode()
+
+        async def upstream(_request):
+            result = next(replies)
+            return httpx.Response(200, headers={"Content-Type": "application/json"},
+                                  stream=ByteStream(lambda: chunks(result)))
+
+        async with gateway(monkeypatch, upstream, mode=mode) as (http, scheduler, _):
+            response = await http.post(path, json=payload(), headers=HEADERS)
+            assert response.status_code == 200 and response.json() == empty
+            assert not scheduler.prefix.records
+            assert "compat.scheduler.first_output" not in capsys.readouterr().out
+            response = await http.post(path, json=payload(), headers=HEADERS)
+            assert response.status_code == 200 and response.json() == useful
+            assert scheduler.prefix.records
+            assert "compat.scheduler.first_output" in capsys.readouterr().out
+
+    asyncio.run(test())
