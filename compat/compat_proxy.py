@@ -39,6 +39,7 @@ SSE 逐行流式转发、绝不缓冲完整响应；指标脱敏——只记规�
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import hashlib
 import json
@@ -63,9 +64,17 @@ except ModuleNotFoundError:  # local package import from the repository root
 try:
     from dsh_prune import DshPruneConfig, apply_dsh_prune
     from prefix_diag import PrefixTracker
+    from cold_scheduler import (JobError, Limits, Scheduler, canonical, echoed_assistant,
+                                prompt_from_body)
+    from scheduler_stream import (DisconnectAwareResponse, SSE_START_BYTES, StreamProgress,
+                                  completed_json, json_object, useful_json_output)
 except ModuleNotFoundError:  # local package import from the repository root
     from compat.dsh_prune import DshPruneConfig, apply_dsh_prune
     from compat.prefix_diag import PrefixTracker
+    from compat.cold_scheduler import (JobError, Limits, Scheduler, canonical, echoed_assistant,
+                                       prompt_from_body)
+    from compat.scheduler_stream import (DisconnectAwareResponse, SSE_START_BYTES, StreamProgress,
+                                         completed_json, json_object, useful_json_output)
 from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
@@ -142,6 +151,9 @@ class CompatReject(Exception):
 def metric(event: str, **fields: Any) -> None:
     """脱敏指标行（stdout → docker logs）。绝不输出 API key、头值或消息正文。"""
     print(json.dumps({"ts": dt.datetime.now(dt.timezone.utc).isoformat(), "event": event, **fields}, ensure_ascii=False), flush=True)
+
+
+SCHEDULER = Scheduler(Limits.from_env(), report=metric)
 
 
 def _blocks(content: Any) -> list[Any]:
@@ -470,7 +482,7 @@ async def _captured_stream(chunks: AsyncIterator[bytes], *, request_id: str,
                            request_raw: bytes, headers: Any, path: str,
                            status_code: int, model: str, protocol: str,
                            started: float, credential: str,
-                           response_content_type: str) -> AsyncIterator[bytes]:
+                           response_content_type: str, observed=None) -> AsyncIterator[bytes]:
     """Tee a completed upstream stream into capture without delaying chunks."""
     captured = bytearray()
     capture_limit = max_capture_bytes()
@@ -483,7 +495,11 @@ async def _captured_stream(chunks: AsyncIterator[bytes], *, request_id: str,
                 truncated = truncated or len(chunk) > room
             else:
                 truncated = True
+            if observed is not None:
+                observed.feed(chunk)
             yield chunk
+        if observed is not None:
+            observed.finish()
     finally:
         schedule_capture(request_id=request_id, request_raw=request_raw,
                          response_raw=bytes(captured), headers=headers, path=path,
@@ -528,13 +544,414 @@ def forwarded_headers(headers: Any, request_id: str) -> list[tuple[str, str]]:
     return fwd
 
 
+SCHEDULER_AUTH_HEADERS = {
+    "authorization", "x-api-key", "x-litellm-api-key", "api-key", "x-goog-api-key",
+    "ocp-apim-subscription-key",
+}
+SCHEDULED_HEADERS = {
+    "content-type", "accept", "accept-encoding", "authorization", "x-api-key",
+    "anthropic-version", "anthropic-beta", "openai-beta", "user-agent",
+    "x-request-id", "x-forwarded-for", "x-forwarded-proto", "x-real-ip", "traceparent", "tracestate",
+}
+SCHEDULED_ROUTE_OVERRIDES = {
+    "api_base", "base_url", "api_key", "azure_ad_token", "custom_llm_provider",
+    "user_config", "router_config", "router_settings_override", "model_list",
+    "deployment", "deployment_id", "specific_deployment", "fastest_response",
+    "headers", "extra_headers", "extra_body", "proxy_server_request", "litellm_logging_obj",
+    "litellm_credential_name", "prompt_id", "prompt_version", "prompt_variables", "prompt_template",
+    "mock_response", "mock_timeout", "prompt", "model_info",
+}
+JOB_IDEMPOTENCY = re.compile(r"[!-~]{1,128}\Z")
+JOB_ID = re.compile(r"[a-zA-Z0-9_-]{32}\Z")
+
+
+def scheduler_error(exc: JobError, proto: str) -> Response:
+    error_type = {
+        400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
+        404: "not_found_error", 409: "invalid_request_error", 413: "request_too_large",
+        429: "rate_limit_error",
+    }.get(exc.status, "api_error")
+    error = {"type": error_type, "message": exc.message}
+    if proto == "anthropic":
+        payload = {"type": "error", "error": error}
+    else:
+        payload = {"error": {**error, "code": exc.code}}
+    return JSONResponse(payload, status_code=exc.status, headers={
+        "x-portal-error-code": exc.code, "x-should-retry": "false", "Cache-Control": "no-store",
+    })
+
+
+def scheduler_identity(request: Request) -> tuple[str, list[tuple[str, str]]]:
+    auth = [(name, value) for name, value in request.headers.items() if name in SCHEDULER_AUTH_HEADERS]
+    if len(auth) != 1 or auth[0][0] not in {"authorization", "x-api-key"}:
+        raise JobError(401, "job_auth_required", "Send one LiteLLM credential in Authorization or x-api-key.")
+    name, value = auth[0]
+    if name == "authorization" and not value.lower().startswith("bearer "):
+        raise JobError(401, "job_auth_required", "Send a bearer LiteLLM credential.")
+    credential = value[7:].strip() if name == "authorization" else value.strip()
+    if not credential or any(ch.isspace() or ch == "," for ch in credential):
+        raise JobError(401, "job_auth_required", "Send one LiteLLM credential.")
+    return hashlib.sha256(credential.encode()).hexdigest(), auth
+
+
+async def authorize_job(key_headers: list[tuple[str, str]], model: str):
+    # This is LiteLLM's filtered catalog, fetched using only the submitting
+    # caller's credential. The actual POST repeats LiteLLM generation auth.
+    try:
+        async with asyncio.timeout(5):
+            catalog = await client.get(f"{LITELLM_BASE}/v1/models", headers=key_headers)
+    except (TimeoutError, httpx.HTTPError):
+        raise JobError(503, "job_auth_unavailable", "LiteLLM authorization is temporarily unavailable.") from None
+    if catalog.status_code in (401, 403):
+        raise JobError(catalog.status_code, "job_auth_denied", "LiteLLM denied access to async jobs.")
+    data = json_object(catalog.content).get("data")
+    if catalog.status_code != 200 or not isinstance(data, list):
+        raise JobError(503, "job_auth_unavailable", "LiteLLM authorization is temporarily unavailable.")
+    if not any(isinstance(entry, dict) and entry.get("id") == model for entry in data):
+        raise JobError(403, "job_model_denied", "The model is unavailable to this LiteLLM credential.")
+
+
+async def limited_job_body(request: Request, limit: int) -> bytes:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise JobError(413, "job_request_too_large", "The submitted request exceeds the async request byte limit.")
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def job_control(request: Request, proto: str, action: str) -> Response:
+    if action not in {"status", "result", "cancel"}:
+        raise JobError(400, "invalid_job_action", "Use X-Portal-Job-Action submit, status, result or cancel.")
+    owner, key_headers = scheduler_identity(request)
+    job_id = request.headers.get("x-portal-job-id", "")
+    if not JOB_ID.fullmatch(job_id):
+        raise JobError(404, "job_not_found", "No async job is available for this key and endpoint.")
+    if await limited_job_body(request, 2):
+        raise JobError(400, "invalid_job_body", "Leave the body empty on async status, result and cancel.")
+    job = SCHEDULER.lookup(job_id, owner, proto)
+    await authorize_job(key_headers, job.scope[2])
+    job = SCHEDULER.lookup(job_id, owner, proto)
+    headers = {"Cache-Control": "no-store", "x-portal-job-status": job.state}
+    if action == "cancel":
+        SCHEDULER.cancel(job)
+        headers["x-portal-job-status"] = job.state
+    if action != "result":
+        return JSONResponse(job.public(), headers=headers)
+    if job.result is not None:
+        result = Response(job.result.body, status_code=job.result.status, headers=headers)
+        result.raw_headers.extend(job.result.headers)
+        return result
+    if job.state in {"queued", "running", "cancelling"}:
+        return JSONResponse(job.public(), status_code=202, headers=headers)
+    raise JobError(409, job.error or "job_cancelled", "The async job finished without an available result.")
+
+
+def validate_scheduled_body(body: dict):
+    if not isinstance(body.get("messages"), list) or not body["messages"]:
+        raise JobError(400, "invalid_scheduled_messages", "Provide a non-empty messages array for the configured model.")
+    if SCHEDULED_ROUTE_OVERRIDES.intersection(body):
+        raise JobError(400, "scheduled_model_override", "Provider, prompt-template, and deployment overrides are unavailable for this model.")
+
+
+class SchedulerObservation:
+    def __init__(self, scope, body, started, mode, inline_system=b""):
+        self.scope, self.started, self.mode = scope, started, mode
+        self.prompt = prompt_from_body(body, SCHEDULER.limits.bytes_per_token, inline_system)
+        self.estimate = SCHEDULER.prefix.estimate(scope, self.prompt)
+        self.progress = None
+        self.response = None
+        self.json_overflow = False
+
+    def mark(self, name, **fields):
+        _, proto, model = self.scope
+        metric(f"compat.scheduler.{name}", protocol=proto, model=model, mode=self.mode,
+               elapsed_ms=round(1000 * (time.monotonic() - self.started)), **fields)
+
+    def decision(self, outcome):
+        self.mark("decision", outcome=outcome, input_tokens_estimate=self.estimate.total,
+                  prefix_tokens_estimate=self.estimate.common, cold_tokens_estimate=self.estimate.cold,
+                  prefill_seconds_estimate=round(self.estimate.seconds, 3),
+                  long_active=SCHEDULER.long, short_active=SCHEDULER.short,
+                  queued=sum(job.state == "queued" for job in SCHEDULER.jobs.values()))
+
+    def first(self):
+        self.mark("first_output")
+
+    def complete_json(self, body: dict | None) -> bool:
+        if not isinstance(body, dict) or not completed_json(body, self.scope[1]):
+            return False
+        if useful_json_output(body, self.scope[1]):
+            self.first()
+            self.success(body)
+        return True
+
+    def success(self, body=None):
+        assistant = echoed_assistant(body, self.scope[1]) if body is not None else None
+        SCHEDULER.prefix.success(self.scope, self.prompt, assistant)
+        self.mark("complete")
+
+    def attach(self, content_type, status):
+        if status != 200:
+            return None
+        if content_type == "text/event-stream":
+            self.progress = StreamProgress(self.scope[1], self.first)
+        elif content_type == "application/json":
+            self.response = bytearray()
+        return self
+
+    def feed(self, chunk):
+        if self.progress is not None:
+            self.progress.feed(chunk)
+        elif self.response is not None and not self.json_overflow:
+            if len(self.response) + len(chunk) <= SCHEDULER.limits.max_result:
+                self.response.extend(chunk)
+            else:
+                self.json_overflow = True
+                self.response.clear()
+
+    def finish(self):
+        if self.progress is not None and self.progress.useful and self.progress.complete and not self.progress.failed:
+            self.success()
+        elif self.response is not None and not self.json_overflow:
+            self.complete_json(json_object(self.response))
+
+
+async def emit_response(send, status, headers, body):
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def emit_scheduler_error(send, proto, status, code, message):
+    err = scheduler_error(JobError(status, code, message), proto)
+    await emit_response(send, err.status_code, err.raw_headers, err.body)
+
+
+def scheduled_proxy(request, url, proto, body, original, forwarded, headers, additions, started, owner,
+                    key_headers, job_action, credential, request_id, inline_system):
+    model = body["model"]
+    scope = (owner, proto, model)
+    async_job = job_action == "submit"
+    scheduled_headers = [(key, value) for key, value in headers if key in SCHEDULED_HEADERS]
+    try:
+        observation = SchedulerObservation(scope, body, started, "async" if async_job else "enforce", inline_system)
+    except (ValueError, RecursionError):
+        return scheduler_error(JobError(400, "invalid_scheduled_body", "Provide valid JSON for the configured model."),
+                               proto)
+    wire = dict(body)
+    wire.update(num_retries=0, max_retries=0, disable_fallbacks=True, model_group_retry_policy={},
+                fallbacks=[], context_window_fallbacks=[], content_policy_fallbacks=[])
+    for key in ("timeout", "stream_timeout", "request_timeout", "retry_policy", "fallback_models"):
+        wire.pop(key, None)
+    if async_job:
+        scheduled_headers.append(("x-litellm-enable-message-redaction", "true"))
+        wire.update(timeout=SCHEDULER.limits.job_seconds, stream_timeout=SCHEDULER.limits.job_seconds)
+    try:
+        content = json.dumps(wire, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    except (ValueError, RecursionError):
+        return scheduler_error(JobError(400, "invalid_scheduled_body", "Provide valid UTF-8 JSON."), proto)
+    wants_stream = body.get("stream") is True
+
+    if async_job:
+        # Snapshot only compact request data for the queued callback. Names
+        # and query values are hashed with the transformed body for dedupe.
+        semantic_headers = [(key, value) for key, value in scheduled_headers
+                            if key in {"content-type", "anthropic-version", "anthropic-beta", "openai-beta"}]
+        fingerprint = hashlib.sha256(canonical([hashlib.sha256(forwarded).hexdigest(), request.url.query,
+                                                sorted(semantic_headers)])).digest()
+        idem_value = request.headers.get("idempotency-key", "")
+        if not JOB_IDEMPOTENCY.fullmatch(idem_value):
+            return scheduler_error(JobError(400, "job_idempotency_required",
+                                            "Supply an Idempotency-Key of 1–128 visible ASCII characters."), proto)
+        idem = hashlib.sha256(idem_value.encode()).hexdigest()
+        size = (len(content) + len(url) + sum(len(key) + len(value) for key, value in scheduled_headers)
+                + 128 * len(observation.prompt.messages) + 1024)
+        async def perform(send):
+            return await execute_scheduled(send, url, content, scheduled_headers, additions, wants_stream,
+                                           observation, deadline=None, result_limit=SCHEDULER.limits.max_result)
+
+        async def submit(send):
+            try:
+                await authorize_job(key_headers, model)
+                job = SCHEDULER.submit(scope, idem, fingerprint, size, perform)
+                observation.decision(f"job_{job.state}")
+                response = JSONResponse(job.public(), status_code=202,
+                                        headers={"Cache-Control": "no-store", "x-portal-job-status": job.state})
+            except JobError as exc:
+                observation.decision(exc.code)
+                response = scheduler_error(exc, proto)
+            await emit_response(send, response.status_code, response.raw_headers, response.body)
+
+        return DisconnectAwareResponse(submit)
+
+    remaining = SCHEDULER.limits.sync_seconds - (time.monotonic() - started)
+    deadline = asyncio.get_running_loop().time() + remaining
+    live_id = request.scope.get("live_request_id")
+
+    async def synchronous(send):
+        lane = SCHEDULER.try_sync(scope, observation.estimate, deadline - asyncio.get_running_loop().time())
+        observation.decision(lane)
+        if lane == "async_required":
+            await emit_scheduler_error(send, proto, 400, lane,
+                                       "The synchronous budget is unavailable for this request. "
+                                       "Submit it as an async job with X-Portal-Job-Action: submit and an Idempotency-Key.")
+        elif lane == "busy":
+            await emit_scheduler_error(send, proto, 429, "scheduler_busy", "The ordinary request slots are busy.")
+        elif lane == "timeout":
+            await emit_scheduler_error(send, proto, 504, "first_output_timeout", "The synchronous first-output budget expired.")
+        else:
+            captured = bytearray()
+            capture_limit = max_capture_bytes()
+            truncated = False
+            status = None
+            content_type = ""
+
+            async def forward(message):
+                nonlocal status, content_type, truncated
+                if message["type"] == "http.response.start":
+                    supplied = Headers(raw=message["headers"])
+                    if "x-portal-error-code" not in supplied:
+                        status = message["status"]
+                        content_type = supplied.get("content-type", "").split(";", 1)[0]
+                elif status is not None:
+                    chunk = message.get("body", b"")
+                    room = capture_limit - len(captured)
+                    captured.extend(chunk[:room])
+                    truncated |= len(chunk) > room
+                await send(message)
+
+            try:
+                await execute_scheduled(forward, url, content, scheduled_headers, additions, wants_stream,
+                                        observation, deadline=deadline, result_limit=None, live_id=live_id)
+            except asyncio.CancelledError:
+                observation.mark("cancelled")
+                raise
+            finally:
+                SCHEDULER.release(lane)
+                if status is not None:
+                    schedule_capture(request_id=request_id, request_raw=original, response_raw=bytes(captured),
+                                     headers=request.headers, path=request.url.path, status_code=status,
+                                     model=model, protocol=proto, started=started, credential=credential,
+                                     response_content_type=content_type, response_truncated=truncated)
+
+    return DisconnectAwareResponse(synchronous)
+
+
+async def execute_scheduled(send, url, content, headers, additions, wants_stream, observation, *, deadline, result_limit, live_id=None):
+    proto = observation.scope[1]
+    upstream = None
+    started_response = False
+    try:
+        async with asyncio.timeout_at(deadline) as first_budget:
+            outgoing = client.build_request("POST", url, headers=headers, content=content)
+            upstream = await client.send(outgoing, stream=True)
+            status = upstream.status_code
+            content_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip()
+            response_headers = [(key, value) for key, value in upstream.headers.raw
+                                if key.decode().lower() not in (RESP_DROP | {"content-encoding", "cache-control"})]
+            if result_limit is not None:
+                response_headers = [(key, value) for key, value in response_headers
+                                    if key.lower() in {b"content-type", b"x-request-id"}]
+            response_headers.extend(additions)
+            chunks = upstream.aiter_bytes()
+            if not 200 <= status < 300 or (content_type != "text/event-stream" and not wants_stream):
+                data = bytearray()
+                async for chunk in chunks:
+                    if result_limit is not None and len(data) + len(chunk) > result_limit:
+                        raise JobError(413, "job_result_too_large", "The async result exceeded its memory limit.")
+                    data.extend(chunk)
+                value = json_object(data)
+                success = status == 200 and completed_json(value, proto)
+                if status == 200 and not success:
+                    await emit_scheduler_error(send, proto, 502, "ineffective_upstream_response",
+                                               "LiteLLM returned no usable completion.")
+                    return False
+                first_budget.reschedule(None)
+                useful = success and useful_json_output(value, proto)
+                if useful:
+                    observation.first()
+                if success:
+                    LIVE_REQUESTS.usage(live_id, value)
+                    if proto == "openai" and normalize_dsml_response(value):
+                        data = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode()
+                await emit_response(send, status, response_headers, bytes(data))
+                if useful:
+                    observation.success(value)
+                return success
+            if content_type != "text/event-stream":
+                await emit_scheduler_error(send, proto, 502, "ineffective_upstream_response",
+                                           "LiteLLM did not return the requested SSE stream.")
+                return False
+
+            if proto == "openai":
+                chunks = _openai_sse_rewritten(chunks, "/v1/chat/completions")
+            progress = StreamProgress(proto, observation.first)
+            pending = bytearray()
+            async for chunk in chunks:
+                progress.feed(chunk)
+                if not started_response:
+                    if progress.failed or (progress.complete and not progress.useful):
+                        break
+                    if not progress.useful:
+                        if len(pending) + len(chunk) > SSE_START_BYTES:
+                            break
+                        pending.extend(chunk)
+                        continue
+                    first_budget.reschedule(None)
+                    await send({"type": "http.response.start", "status": status, "headers": response_headers})
+                    started_response = True
+                    if pending:
+                        await send({"type": "http.response.body", "body": bytes(pending), "more_body": True})
+                        pending.clear()
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            if not started_response:
+                await emit_scheduler_error(send, proto, 502, "ineffective_upstream_response",
+                                           "LiteLLM returned no effective SSE output.")
+                return False
+            await send({"type": "http.response.body", "body": b""})
+            success = progress.complete and not progress.failed
+            if success:
+                observation.success()
+            return success
+    except TimeoutError:
+        if deadline is None:
+            raise
+        observation.mark("first_output_timeout")
+        await emit_scheduler_error(send, proto, 504, "first_output_timeout",
+                                   "The synchronous first-output budget expired. Use async submission for long inputs.")
+        return False
+    except httpx.HTTPError as exc:
+        observation.mark("upstream_error", error=type(exc).__name__)
+        if not started_response:
+            await emit_scheduler_error(send, proto, 502, "scheduler_upstream_error", "LiteLLM did not complete this request.")
+        else:
+            await send({"type": "http.response.body", "body": b""})
+        return False
+    finally:
+        if upstream is not None:
+            await upstream.aclose()
+
+
 async def compat_proxy(request: Request) -> Response:
     path = request.url.path
     query = request.url.query
     proto = "anthropic" if path.startswith("/v1/messages") else "openai"
     url = LITELLM_BASE + path + (f"?{query}" if query else "")
-    raw = await request.body()
     started = time.monotonic()
+    is_generation = request.method == "POST" and not path.endswith("/count_tokens")
+    job_action = request.headers.get("x-portal-job-action", "") if is_generation else ""
+    if job_action and (SCHEDULER.limits.mode != "enforce" or SCHEDULER.clock() < SCHEDULER.enforce_at):
+        return scheduler_error(JobError(503, "jobs_disabled", "Async jobs are unavailable while scheduling is disabled or observing."),
+                               proto)
+    try:
+        if job_action == "submit":
+            raw = await limited_job_body(request, SCHEDULER.limits.max_request)
+        elif job_action:
+            return await job_control(request, proto, job_action)
+        else:
+            raw = await request.body()
+    except JobError as exc:
+        return scheduler_error(exc, proto)
     credential = extract_credential(request.headers)
     request_id = request.headers.get("x-request-id") or request.headers.get("x-litellm-call-id") or request.scope.get("live_request_id") or f"req_{time.time_ns()}"
 
@@ -544,13 +961,38 @@ async def compat_proxy(request: Request) -> Response:
     budget_info = None
     try:
         parsed = json.loads(raw) if raw else None
-    except ValueError:
+    except (ValueError, RecursionError):
         parsed = None
+    model = parsed.get("model") if isinstance(parsed, dict) else None
+    mode = SCHEDULER.mode(model) if is_generation else "off"
+    if mode != "enforce" and job_action == "submit":
+        return scheduler_error(JobError(400, "job_model_unavailable",
+                                        "Async jobs require an explicitly enabled local model."), proto)
+    if is_generation:
+        query_models = request.query_params.getlist("model")
+        batch = isinstance(model, str) and "," in model and any(
+            SCHEDULER.mode(alias.strip()) == "enforce" for alias in model.split(",")
+        )
+        if batch or (query_models and (mode == "enforce" or any(
+                SCHEDULER.mode(value) == "enforce" for value in query_models))):
+            return scheduler_error(JobError(400, "scheduled_model_override",
+                                            "Use one model in the request body and omit the model query parameter."), proto)
+    if mode == "enforce":
+        try:
+            owner, key_headers = scheduler_identity(request)
+            validate_scheduled_body(parsed)
+        except JobError as exc:
+            return scheduler_error(exc, proto)
     await LIVE_REQUESTS.describe(request.scope.get("live_request_id"),
                                  model=parsed.get("model") if isinstance(parsed, dict) else "",
                                  streaming=isinstance(parsed, dict) and parsed.get("stream") is True,
                                  body=parsed if isinstance(parsed, dict) else None, request_bytes=len(raw))
+    inline_system = b""
     if isinstance(parsed, dict):
+        if mode != "off" and proto == "anthropic" and isinstance(parsed.get("messages"), list):
+            system_messages = [item for item in parsed["messages"]
+                               if isinstance(item, dict) and item.get("role") in ("system", "developer")]
+            inline_system = hashlib.sha256(canonical(system_messages)).digest()
         try:
             tc_info = rewrite_forced_tool_choice(parsed, proto)
         except CompatReject as exc:
@@ -559,10 +1001,11 @@ async def compat_proxy(request: Request) -> Response:
         sys_info = normalize_anthropic_messages(parsed) if proto == "anthropic" else None
         dsml_info = normalize_dsml_history(parsed) if proto == "openai" else None
         dsh_info = None
-        if DSH_PRUNE.enabled_for(credential, request.headers.get("user-agent")):
+        if not job_action and DSH_PRUNE.enabled_for(credential, request.headers.get("user-agent")):
             dsh_info = apply_dsh_prune(parsed, proto, DSH_PRUNE)
-        optimized, optimization_info = OPTIMIZER.transform(parsed, credential)
-        parsed = optimized
+        optimization_info = {"enabled": False}
+        if not job_action:
+            parsed, optimization_info = OPTIMIZER.transform(parsed, credential)
         cap_info = clamp_max_tokens(parsed, proto, MAX_TOKENS_CAPS)
         # count_tokens 不生成，没有思考可限
         if not path.endswith("/count_tokens"):
@@ -570,6 +1013,8 @@ async def compat_proxy(request: Request) -> Response:
         if tc_info or sys_info or dsml_info or cap_info or budget_info or dsh_info:
             out_body = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False).encode()
             if tc_info:
+                if mode != "off":
+                    tc_info.pop("to", None)
                 metric("compat.tool_choice_rewrite", endpoint=path, **tc_info)
             if sys_info:
                 metric("compat.transform", rule=US13_VERSION, endpoint=path, **sys_info)
@@ -603,7 +1048,7 @@ async def compat_proxy(request: Request) -> Response:
                    last_user_degraded=image_evict.get("last_user_degraded"),
                    bytes_removed=image_evict.get("bytes_removed", 0))
 
-    if PREFIX_TRACKER is not None and isinstance(parsed, dict) and not path.endswith("/count_tokens"):
+    if not job_action and PREFIX_TRACKER is not None and isinstance(parsed, dict) and not path.endswith("/count_tokens"):
         try:
             divergence = PREFIX_TRACKER.observe(hashlib.sha256(credential.encode()).hexdigest()[:12], parsed, proto)
         except Exception:  # 诊断绝不影响转发
@@ -615,6 +1060,24 @@ async def compat_proxy(request: Request) -> Response:
     if live_row is not None:
         live_row["forwarded_request_bytes"] = len(out_body)
     fwd = forwarded_headers(request.headers, request_id)
+    additions = []
+    if images_pruned:
+        additions.append((b"x-portal-images-pruned", str(images_pruned).encode()))
+    if cap_info:
+        additions.append((b"x-portal-max-tokens-capped", str(cap_info["capped"]).encode()))
+    if budget_info:
+        additions.append((b"x-portal-thinking-budget", str(budget_info["budget"]).encode()))
+    if mode == "enforce":
+        return scheduled_proxy(request, url, proto, parsed, raw, out_body, fwd, additions, started,
+                               owner, key_headers, job_action, credential, request_id, inline_system)
+    observer = None
+    if mode == "observe":
+        try:
+            owner, _ = scheduler_identity(request)
+            observer = SchedulerObservation((owner, proto, model), parsed, started, "observe", inline_system)
+            observer.decision("observe")
+        except (JobError, ValueError, RecursionError):
+            pass
     upstream_request = client.build_request(request.method, url, headers=fwd, content=out_body)
     try:
         upstream = await client.send(upstream_request, stream=True)
@@ -623,13 +1086,7 @@ async def compat_proxy(request: Request) -> Response:
         return error_response(CompatReject(502, "upstream_unavailable", UPSTREAM_MESSAGE), proto)
 
     header_pairs = [(k.encode("latin-1"), v.encode("latin-1")) for k, v in upstream.headers.items() if k.lower() not in RESP_DROP]
-    if images_pruned:
-        header_pairs.append((b"x-portal-images-pruned", str(images_pruned).encode()))
-    if cap_info:
-        header_pairs.append((b"x-portal-max-tokens-capped", str(cap_info["capped"]).encode()))
-    if budget_info:
-        header_pairs.append((b"x-portal-thinking-budget", str(budget_info["budget"]).encode()))
-    headers = Headers(raw=header_pairs)
+    headers = Headers(raw=header_pairs + additions)
     content_type = upstream.headers.get("content-type", "").split(";")[0].strip()
     # OpenAI 非流式响应：forced 路径下 vLLM 会回 DSML 标记文本作 arguments——读转 JSON 再回客户端。
     # 非流式响应本就要完整到达，读改写不引入缓冲延迟；流式仍走逐行转发不受影响。
@@ -640,6 +1097,8 @@ async def compat_proxy(request: Request) -> Response:
             value = json.loads(raw_response)
         except ValueError:
             value = None
+        if observer is not None:
+            observer.complete_json(value)
         LIVE_REQUESTS.usage(request.scope.get("live_request_id"), value)
         if isinstance(value, dict) and normalize_dsml_response(value):
             metric("compat.dsml_args_normalized", endpoint=path, side="response", calls=1)
@@ -658,14 +1117,16 @@ async def compat_proxy(request: Request) -> Response:
             request_raw=raw, headers=request.headers, path=path,
             status_code=upstream.status_code, model=str((parsed or {}).get("model") or ""),
             protocol=proto, started=started, credential=credential,
-            response_content_type=content_type)
+            response_content_type=content_type,
+            observed=observer.attach(content_type, upstream.status_code) if observer is not None else None)
     else:
         body_stream = _captured_stream(
             _passthrough(upstream.aiter_raw()), request_id=request_id,
             request_raw=raw, headers=request.headers, path=path,
             status_code=upstream.status_code, model=str((parsed or {}).get("model") or ""),
             protocol=proto, started=started, credential=credential,
-            response_content_type=content_type)
+            response_content_type=content_type,
+            observed=observer.attach(content_type, upstream.status_code) if observer is not None else None)
     return StreamingResponse(
         body_stream,
         status_code=upstream.status_code,
@@ -700,9 +1161,11 @@ ROUTES.append(Route("/api/v1/conversation-monitor/stream", conversation_monitor_
 @asynccontextmanager
 async def _lifespan(_: Any) -> AsyncIterator[None]:
     await LIVE_REQUESTS.start()
+    SCHEDULER.start()
     try:
         yield
     finally:
+        await SCHEDULER.stop()
         await LIVE_REQUESTS.stop()
         await client.aclose()
 
