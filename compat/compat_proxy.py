@@ -765,7 +765,7 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
                                             "Supply an Idempotency-Key of 1–128 visible ASCII characters."), proto)
         idem = hashlib.sha256(idem_value.encode()).hexdigest()
         size = (len(content) + len(url) + sum(len(key) + len(value) for key, value in scheduled_headers)
-                + 128 * len(observation.prompt.messages) + 1024)
+                + len(observation.prompt.messages) + 1024)
         async def perform(send):
             return await execute_scheduled(send, url, content, scheduled_headers, additions, wants_stream,
                                            observation, deadline=None, result_limit=SCHEDULER.limits.max_result)
@@ -789,8 +789,11 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     live_id = request.scope.get("live_request_id")
 
     async def synchronous(send):
-        lane = SCHEDULER.try_sync(scope, observation.estimate, deadline - asyncio.get_running_loop().time())
-        observation.decision(lane)
+        history_id = observation.prompt.history_probe(body, SCHEDULER.limits)
+        remaining = deadline - asyncio.get_running_loop().time()
+        lane = SCHEDULER.try_sync(scope, observation.estimate, remaining, history_id)
+        probing = lane == "long" and observation.estimate.seconds > remaining
+        observation.decision("probe" if probing else lane)
         if lane == "async_required":
             await emit_scheduler_error(send, proto, 400, lane,
                                        "The synchronous budget is unavailable for this request. "

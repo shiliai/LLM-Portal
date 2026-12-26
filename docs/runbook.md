@@ -48,6 +48,8 @@
     - **前缀分歧诊断 `COMPAT_PREFIX_DIAG=1`**：只读。同一 key 的连续请求出现中途改写（而不是追加）时，记录第一个分歧点的消息序号、角色、变化的字段、前后长度、是否带裁剪标记，以及之前的公共前缀字符数；只记长度和哈希，不记原文。指标 `compat.prefix_divergence`，用于判断 `cached=0` 是谁在哪里改了历史。
     - **思考预算只对支持 `thinking_budget` 的上游开启**（TensorFold 实测支持；不支持的上游可能对未知字段报 400，等于把该模型组的请求全部打挂）。数值取法：预算略高于日常思考峰值（留数倍余量），钳制低于客户端常要的输出上限。未命中的请求保持原始字节透传。
 
+对于启用[冷输入调度](compat-cold-scheduler.md)的本地模型，升级后可在执行模式使用有界多轮探测恢复引擎仍热的会话。排查长会话连续 400 时，核对 `compat.scheduler.decision` 中的前缀估算、槽位与 `probe` 结果，不要据此直接重启推理引擎。
+
 ## 2. VPS 部署（一次性）
 
 前置：`ssh your-vps` 可登，用户在 docker 组，并完成所选入口模式的网络准备。standalone 需 DNS A 记录及 80/443/tcp、51820/udp；external 需既有 nginx/certbot；offload 需受信 LAN 上游反代至本机 80/tcp，并放行站点直连的 51820/udp。ufw 与 BBR sysctl 可能需要一次性 sudo。
