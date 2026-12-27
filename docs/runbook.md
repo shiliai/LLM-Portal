@@ -50,6 +50,8 @@
 
 对于启用[冷输入调度](compat-cold-scheduler.md)的本地模型，升级后可在执行模式使用有界多轮探测恢复引擎仍热的会话。排查长会话连续 400 时，核对 `compat.scheduler.decision` 中的前缀估算、槽位与 `probe` 结果，不要据此直接重启推理引擎。
 
+多轮同步探测仍超过首响应预算时，可对明确授权的本地模型和 Key 使用[Harness 输入预热](compat-cold-scheduler.md)。该功能默认关闭，预热计入模型用量。验收时同时检查 `history_warm`、`compat.scheduler.warmed` 和后续实际推理，不能将 HTTP 503 或后台完成本身视作回答成功。
+
 ## 2. VPS 部署（一次性）
 
 前置：`ssh your-vps` 可登，用户在 docker 组，并完成所选入口模式的网络准备。standalone 需 DNS A 记录及 80/443/tcp、51820/udp；external 需既有 nginx/certbot；offload 需受信 LAN 上游反代至本机 80/tcp，并放行站点直连的 51820/udp。ufw 与 BBR sysctl 可能需要一次性 sudo。

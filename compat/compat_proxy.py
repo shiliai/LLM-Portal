@@ -717,6 +717,78 @@ class SchedulerObservation:
             self.complete_json(json_object(self.response))
 
 
+async def warm_input(send, url, content, headers, scope, prompt):
+    # 预热不执行工具、不返回生成结果。只有后端确认实际处理了输入才记指纹。
+    async with client.stream("POST", url, headers=headers, content=content) as response:
+        data = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(data) + len(chunk) > 256 * 1024:
+                raise JobError(502, "warm_response_too_large", "Unexpected prefill response.")
+            data.extend(chunk)
+        if response.status_code != 200:
+            if response.status_code in (400, 413, 422) and re.search(
+                    rb"context_length_exceeded|context window|maximum context|exceeds.{0,60}context|too many tokens",
+                    data, re.I):
+                raise JobError(400, "context_length_exceeded", "Input exceeds the model context.")
+            raise JobError(502, "warm_upstream_error", "Prefill failed.")
+        value = json_object(data)
+        usage = value.get("usage")
+        if not (completed_json(value, "openai") and isinstance(usage, dict)
+                and type(usage.get("prompt_tokens")) is int and usage["prompt_tokens"] > 0
+                and usage.get("completion_tokens") == 1):
+            raise JobError(502, "warm_unconfirmed", "Prefill usage was not confirmed.")
+    SCHEDULER.prefix.success(scope, prompt)
+    metric("compat.scheduler.warmed", model=scope[2], prompt_tokens=usage["prompt_tokens"])
+    await emit_response(send, 204, [], b"")
+    return True
+
+
+async def enqueue_warm(send, scope, prompt, url, wire, headers, key_headers, deadline):
+    limits = SCHEDULER.limits
+    try:
+        async with asyncio.timeout_at(deadline):
+            await authorize_job(key_headers, scope[2])
+        job = SCHEDULER.warm_match(scope, prompt)
+        if job is None:
+            for key in ("stream_options", "max_completion_tokens", "stop", "stop_sequences", "best_of"):
+                wire.pop(key, None)
+            wire.update(stream=False, n=1, max_tokens=1, timeout=limits.job_seconds)
+            content = json.dumps(wire, ensure_ascii=False, separators=(",", ":")).encode()
+            headers = [(k, v) for k, v in headers if k not in ("accept", "x-request-id")]
+            headers.extend([("accept", "application/json"), ("x-litellm-enable-message-redaction", "true")])
+            size = len(content) + len(prompt.messages) + len(url) + sum(len(k)+len(v) for k, v in headers) + 1024
+            if len(content) > limits.max_request:
+                raise JobError(413, "job_request_too_large", "Input exceeds prefill size limit.")
+            async def perform(collect):
+                return await warm_input(collect, url, content, headers, scope, prompt)
+
+            digest = hashlib.sha256(prompt.root + prompt.messages).digest()
+            job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform)
+            job.warm_prompt = prompt
+        if job.state in ("queued", "running"):
+            err = scheduler_error(JobError(503, "prefix_warming",
+                                  "Local input cache is warming. Retry this conversation after 15 seconds."), "openai")
+            err.headers["retry-after"] = "15"
+            err.headers["x-should-retry"] = "true"
+            err.headers["x-portal-job-id"] = job.id
+            err.headers["x-portal-job-status"] = job.state
+        elif job.error == "context_length_exceeded":
+            err = scheduler_error(JobError(400, job.error, "Input exceeds the model context."), "openai")
+        elif job.state == "succeeded" and SCHEDULER.prefix.estimate(scope, prompt).seconds < limits.sync_seconds:
+            err = scheduler_error(JobError(503, "prefix_ready", "Input cache updated. Retry now."), "openai")
+            err.headers["retry-after"] = "1"
+            err.headers["x-should-retry"] = "true"
+        elif job.state == "succeeded":
+            err = scheduler_error(JobError(400, "async_required", "Prefix no longer reusable. Submit an async job."), "openai")
+        else:
+            err = scheduler_error(JobError(502, job.error or "warm_cancelled", "Local prefill did not complete."), "openai")
+    except TimeoutError:
+        err = scheduler_error(JobError(504, "first_output_timeout", "Authorization exceeded the deadline."), "openai")
+    except JobError as exc:
+        err = scheduler_error(exc, "openai")
+    await emit_response(send, err.status_code, err.raw_headers, err.body)
+
+
 async def emit_response(send, status, headers, body):
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
@@ -791,6 +863,13 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     async def synchronous(send):
         history_id = observation.prompt.history_probe(body, SCHEDULER.limits)
         remaining = deadline - asyncio.get_running_loop().time()
+        if (history_id is not None and proto == "openai" and 0 < remaining < observation.estimate.seconds
+                and f"{model}:{owner}" in SCHEDULER.limits.dsh_warm
+                and request.headers.get("user-agent", "").lower().startswith("deepseek-harness/")
+                and not request.url.query):
+            observation.decision("history_warm")
+            await enqueue_warm(send, scope, observation.prompt, url, wire, scheduled_headers, key_headers, deadline)
+            return
         lane = SCHEDULER.try_sync(scope, observation.estimate, remaining, history_id)
         probing = lane == "long" and observation.estimate.seconds > remaining
         observation.decision("probe" if probing else lane)
