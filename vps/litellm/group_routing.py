@@ -11,7 +11,39 @@
    也盖不掉网关的组 tag。
 """
 
+import hashlib
+import json
+import os
+import time
+from collections import OrderedDict
+
 from litellm.integrations.custom_logger import CustomLogger
+
+
+STICKY_MODELS = frozenset(name.strip() for name in os.getenv("PORTAL_STICKY_MODELS", "").split(",") if name.strip())
+
+
+def _session_digest(model, messages, kwargs):
+    # LiteLLM stores the authenticated key hash in different metadata channels by protocol.
+    for channel in ("litellm_metadata", "metadata"):
+        metadata = kwargs.get(channel)
+        if not isinstance(metadata, dict) or not metadata.get("user_api_key_hash"):
+            continue
+        session = metadata.get("session_id")
+        if isinstance(session, str) and session:
+            anchor = ("session", session)
+        else:
+            first = next((_get(m, "content") for m in messages or () if _get(m, "role") == "user"), None)
+            if not first:
+                return None
+            anchor = ("first_user", first)
+        try:
+            material = json.dumps([model, metadata["user_api_key_hash"], anchor],
+                                  sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            return hashlib.sha256(material.encode()).digest()
+        except (TypeError, ValueError, RecursionError):
+            return None
+    return None
 
 
 def _get(d, key):
@@ -111,6 +143,41 @@ def _apply(group: str, data) -> None:
 
 class GroupRoutingHook(CustomLogger):
     """async_pre_call_hook：鉴权后、路由前，Key 的 metadata.group → 本请求路由 tag。"""
+
+    def __init__(self):
+        super().__init__()
+        self._pins = OrderedDict()
+
+    async def async_filter_deployments(self, model, healthy_deployments, messages, request_kwargs=None,
+                                       parent_otel_span=None, **kwargs):
+        if not STICKY_MODELS or model not in STICKY_MODELS or not healthy_deployments:
+            return healthy_deployments
+        request = request_kwargs or {}
+        if request.get("_excluded_deployment_ids") or request.get("_target_order") is not None:
+            return healthy_deployments
+        # 1.96.2 invokes this after health/cooldown/blocked filtering, but before
+        # group tags and priority. Never narrow pools with different policies.
+        candidates = {}
+        policy = None
+        for deployment in healthy_deployments:
+            params = deployment.get("litellm_params") or {}
+            info = deployment.get("model_info") or {}
+            current = (frozenset(params.get("tags") or ()), params.get("order"))
+            if not info.get("id") or info.get("blocked") or (policy is not None and current != policy):
+                return healthy_deployments
+            policy = current
+            candidates[str(info["id"])] = deployment
+        key = _session_digest(model, messages, request)
+        if not key:
+            return healthy_deployments
+        now = time.monotonic()
+        expires, selected = self._pins.pop(key, (0, None))
+        if expires <= now or selected not in candidates:
+            selected = max(candidates, key=lambda ident: hashlib.sha256(key + ident.encode()).digest())
+        self._pins[key] = (now + 1800, selected)
+        if len(self._pins) > 4096:
+            self._pins.popitem(last=False)
+        return [candidates[selected]]
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         metadata = getattr(user_api_key_dict, "metadata", None) or {}
