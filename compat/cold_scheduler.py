@@ -57,6 +57,7 @@ class Limits:
     short_tokens: int = 8192
     probe_tokens: int = 0
     history_probe_tokens: int = 0
+    dsh_warm: frozenset[str] = frozenset()
     short_slots: int = 8
     long_slots: int = 1
     job_seconds: int = 1200
@@ -89,6 +90,7 @@ class Limits:
             short_tokens=number("SHORT_TOKENS", 8192, 1, 1000000),
             probe_tokens=number("PROBE_TOKENS", 0, 0, 1000000),
             history_probe_tokens=number("HISTORY_PROBE_TOKENS", 0, 0, 1048576),
+            dsh_warm=frozenset(v.strip() for v in os.environ.get("COMPAT_SCHEDULER_DSH_WARM", "").split(",") if v.strip()),
             short_slots=number("SHORT_SLOTS", 8, 1, 64),
             long_slots=number("LONG_SLOTS", 1, 1, 8),
             job_seconds=number("JOB_SECONDS", 1200, 1, 7200),
@@ -281,6 +283,7 @@ class Job:
     state: str = "queued"
     result: JobResult | None = None
     task: asyncio.Task | None = None
+    warm_prompt: Prompt | None = None
     error: str | None = None
 
     def public(self) -> dict:
@@ -424,6 +427,21 @@ class Scheduler:
             raise JobError(404, "job_not_found", "No async job is available for this key and endpoint.")
         return job
 
+    def warm_match(self, scope: Scope, prompt: Prompt) -> Job | None:
+        # Harness 会在重发时追加报错或新消息。近似匹配仅合并预热，不授予前缀信用。
+        self.sweep()
+        for job in reversed(self.jobs.values()):
+            old = job.warm_prompt
+            if job.scope != scope or old is None or old.root != prompt.root:
+                continue
+            overlap = old.overlap_bytes(prompt) / self.limits.bytes_per_token
+            if old.messages == prompt.messages or (
+                overlap >= 0.9 * max(old.tokens, prompt.tokens)
+                and max(old.tokens, prompt.tokens) - overlap <= self.limits.short_tokens
+            ):
+                return job
+        return None
+
     def cancel(self, job: Job):
         if job.state == "queued":
             self.finish(job, "cancelled")
@@ -434,7 +452,8 @@ class Scheduler:
 
     def finish(self, job: Job, state: str, *, result=None, error=None):
         self.retained -= job.retained_bytes
-        job.retained_bytes = result.size if result else 0
+        job.retained_bytes = (result.size if result else 0) + (
+            len(job.warm_prompt.messages) if job.warm_prompt is not None else 0)
         self.retained += job.retained_bytes
         job.operation = None
         job.state, job.result, job.error = state, result, error
