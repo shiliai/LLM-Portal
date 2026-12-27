@@ -810,6 +810,20 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     except (ValueError, RecursionError):
         return scheduler_error(JobError(400, "invalid_scheduled_body", "Provide valid JSON for the configured model."),
                                proto)
+    if job_action == "auto":
+        auto_key = request.headers.get("idempotency-key", "")
+        if not JOB_IDEMPOTENCY.fullmatch(auto_key):
+            return scheduler_error(JobError(400, "job_idempotency_required", "Supply a valid Idempotency-Key."), proto)
+        # A completed job can itself make this retry look hot. Preserve its
+        # identity and run the normal fingerprint and authorization checks.
+        existing = (scope, hashlib.sha256(auto_key.encode()).hexdigest()) in SCHEDULER.ids
+        estimate = observation.estimate
+        remaining = SCHEDULER.limits.sync_seconds - (time.monotonic() - started)
+        fresh = estimate.total - estimate.common if SCHEDULER.limits.prefix_credit else estimate.total
+        occupied = fresh > SCHEDULER.limits.short_tokens and SCHEDULER.long >= SCHEDULER.limits.long_slots
+        async_job = existing or estimate.seconds > remaining or occupied
+        if async_job:
+            observation.mode = "async"
     wire = dict(body)
     wire.update(num_retries=0, max_retries=0, disable_fallbacks=True, model_group_retry_policy={},
                 fallbacks=[], context_window_fallbacks=[], content_policy_fallbacks=[])
@@ -1026,7 +1040,7 @@ async def compat_proxy(request: Request) -> Response:
         return scheduler_error(JobError(503, "jobs_disabled", "Async jobs are unavailable while scheduling is disabled or observing."),
                                proto)
     try:
-        if job_action == "submit":
+        if job_action in ("submit", "auto"):
             raw = await limited_job_body(request, SCHEDULER.limits.max_request)
         elif job_action:
             return await job_control(request, proto, job_action)
@@ -1047,6 +1061,8 @@ async def compat_proxy(request: Request) -> Response:
         parsed = None
     model = parsed.get("model") if isinstance(parsed, dict) else None
     mode = SCHEDULER.mode(model) if is_generation else "off"
+    if job_action == "auto" and (mode != "enforce" or model not in SCHEDULER.limits.auto_models):
+        return scheduler_error(JobError(400, "job_model_unavailable", "Automatic jobs are disabled for this model."), proto)
     if mode != "enforce" and job_action == "submit":
         return scheduler_error(JobError(400, "job_model_unavailable",
                                         "Async jobs require an explicitly enabled local model."), proto)

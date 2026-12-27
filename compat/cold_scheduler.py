@@ -47,6 +47,7 @@ def read_segments(raw: str) -> tuple[tuple[float, float], ...]:
 class Limits:
     mode: str = "off"
     models: frozenset[str] = frozenset()
+    auto_models: frozenset[str] = frozenset()
     sync_seconds: float = 60
     observe_seconds: int = 0
     base_seconds: float = 2
@@ -80,6 +81,8 @@ class Limits:
         number = env_number
         return cls(
             mode=mode, models=models,
+            auto_models=frozenset(s.strip() for s in os.environ.get("COMPAT_SCHEDULER_AUTO_MODELS", "").split(",")
+                                  if s.strip() in models),
             sync_seconds=number("SYNC_SECONDS", 60, 0.01, 60, float),
             observe_seconds=number("OBSERVE_SECONDS", 0, 0, 86400),
             base_seconds=number("BASE_SECONDS", 2, 0, 60, float),

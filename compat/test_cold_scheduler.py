@@ -429,6 +429,40 @@ DSH = {**HEADERS, "user-agent": "deepseek-harness/0.2"}
 WARM = frozenset({MODEL + ":" + hashlib.sha256(SECRET.encode()).hexdigest()})
 
 
+def test_auto_cold_then_hot_and_retry(monkeypatch):
+    async def test():
+        calls = []
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            calls.append(json.loads(req.content)["messages"])
+            return httpx.Response(200, json=OPENAI_RESULT)
+        headers = {**submit_headers(), "x-portal-job-action": "auto"}
+        cold = payload("x" * 410000)
+        async with gateway(monkeypatch, upstream) as (http, _, _):
+            assert (await http.post(OPENAI, headers=headers, json=cold)).status_code == 400
+        async with gateway(monkeypatch, upstream, auto_models=frozenset({MODEL})) as (http, sched, _):
+            bad = await http.post(OPENAI, headers={**HEADERS, "x-portal-job-action": "auto"}, json=cold)
+            assert bad.status_code == 400 and not calls
+            pending = await http.post(OPENAI, headers=headers, json=cold)
+            assert pending.status_code == 202
+            job_id = pending.json()["job_id"]
+            await until(lambda: sched.jobs[job_id].state == "succeeded")
+            again = await http.post(OPENAI, headers=headers, json=cold)
+            assert again.json()["job_id"] == job_id
+            assert (await http.post(OPENAI, headers=headers, json=payload())).status_code == 409
+            assert calls == [cold["messages"]]
+            follow = {**cold, "messages": [*cold["messages"], {"role": "user", "content": "go"}]}
+            hot = await http.post(OPENAI, headers={**headers, "idempotency-key": "hot"}, json=follow)
+            assert hot.status_code == 200 and len(calls) == 2
+            sched.long = 1
+            queued = await http.post(OPENAI, headers={**headers, "idempotency-key": "busy"}, json=payload("b" * 50000))
+            assert queued.status_code == 202 and len(calls) == 2
+            assert (await http.post(OPENAI, headers={**headers, "idempotency-key": "short"}, json=payload())).status_code == 200
+    asyncio.run(test())
+
+
 def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys):
     async def test():
         release = asyncio.Event()
@@ -521,7 +555,11 @@ def test_dsh_prewarm_requires_exact_scope_and_history(monkeypatch):
 
 
 @pytest.mark.parametrize("path", (OPENAI, ANTHROPIC))
-def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys, path):
+@pytest.mark.parametrize("action", ("submit", "auto"))
+def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys, path, action):
+    def headers(key=SECRET):
+        return {**submit_headers(key), "x-portal-job-action": action}
+
     async def test():
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -549,9 +587,9 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys,
             assert request.headers.get("x-litellm-enable-message-redaction") == "true"
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ByteStream(chunks))
 
-        async with gateway(monkeypatch, upstream) as (http, scheduler, _):
+        async with gateway(monkeypatch, upstream, auto_models=frozenset({MODEL}), sync_seconds=10) as (http, scheduler, _):
             for key, code in (("invalid", 401), ("no-model", 403)):
-                refused = await http.post(path, json=payload(original), headers=submit_headers(key))
+                refused = await http.post(path, json=payload(original), headers=headers(key))
                 assert refused.status_code == code
             assert not scheduler.jobs and not calls
             name = "fixture_user_tool_name"
@@ -563,13 +601,13 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys,
                 tools = [{"type": "function", "function": {"name": name, "parameters": schema}}]
                 choice = "required"
             req = payload(original, stream=True, tools=tools, tool_choice=choice)
-            pending = await http.post(path, json=req, headers=submit_headers())
+            pending = await http.post(path, json=req, headers=headers())
             assert pending.status_code == 202
             job_id = pending.json()["job_id"]
             await entered.wait()
-            repeat = await http.post(path, json=req, headers=submit_headers())
+            repeat = await http.post(path, json=req, headers=headers())
             assert repeat.json()["job_id"] == job_id
-            changed = await http.post(path, json={**req, "temperature": 0.42}, headers=submit_headers())
+            changed = await http.post(path, json={**req, "temperature": 0.42}, headers=headers())
             assert changed.status_code == 409
             for action in ("status", "result", "cancel"):
                 assert (await http.post(path, headers=control_headers(job_id, action, "other-tenant"))).status_code == 404
