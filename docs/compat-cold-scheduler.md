@@ -10,6 +10,7 @@
 COMPAT_SCHEDULER_MODE=enforce
 COMPAT_SCHEDULER_MODELS=local-long-context
 COMPAT_SCHEDULER_OBSERVE_SECONDS=1800
+COMPAT_SCHEDULER_SYNC_SECONDS=59
 ```
 
 - `off` 默认关闭。常规生成请求透明经过已有 compat 规则，显式 job 操作返回 `jobs_disabled`。
@@ -22,7 +23,7 @@ COMPAT_SCHEDULER_OBSERVE_SECONDS=1800
 
 ### 实验：按预算自动提交
 
-仅在隔离的 compat 进程设置 `COMPAT_SCHEDULER_AUTO_MODELS`，使用逗号分隔的专用模型别名；默认空。别名必须也在 `COMPAT_SCHEDULER_MODELS` 中，且处于 enforce 阶段。先只用指向单一部署的别名，避免同一会话切换节点后高估命中。此实验未修改生产 Compose。
+设置 `COMPAT_SCHEDULER_AUTO_MODELS`，使用逗号分隔的专用本地模型别名，默认空。别名必须也在 `COMPAT_SCHEDULER_MODELS` 中，且处于 enforce 阶段。优先使用指向单一部署的别名，避免同一会话切换节点后高估命中。
 
 支持两种返回格式的客户端可以在生成请求上同时发送 `X-Portal-Job-Action: auto` 和 `Idempotency-Key`。估算超过剩余同步预算、或重请求遇到重槽已满时，按原文走 submit 流程；收到 HTTP 202 后用同一凭据和协议查询 status、result 或 cancel。202 并非首个模型输出。其余请求直接返回原协议的同步结果或流，不延长同步期限。普通客户端不发送 auto，不会自动转后台。
 
@@ -36,11 +37,13 @@ COMPAT_SCHEDULER_OBSERVE_SECONDS=1800
 
 在同一凭证、协议、模型下，按输入选项与前 32 条消息的摘要区分会话，每个前缀 TTL 内同一摘要最多探测一次，合计最多 3 次。失败或取消也消耗额度，重槽已满则不消耗。条件仅用于限流，不提供任何缓存信用；真正的冷输入仍可能超时，需要显式异步预热。单条超大输入不会使用多轮探测。
 
-### 仅对明确授权的本地 Harness 预热
+### DeepSeek Harness 后台输入预热
 
-`COMPAT_SCHEDULER_DSH_WARM` 默认留空。仅对确定是自有本地推理的别名，在确认用户接受后台输入预热及用量记录后，配置逗号分隔的 `模型别名:凭证的完整小写SHA256摘要`，不支持通配符。必须同时启用执行模式及多轮探测。仅对符合上述历史条件、无 query 的 OpenAI 流式请求且 User-Agent 以 `deepseek-harness/` 开头时生效。此策略代替超预算的同步探测，其他客户端不变。
+对确认允许后台预热并记录用量的本地模型，在 `COMPAT_SCHEDULER_DSH_WARM_MODELS` 填写逗号分隔的公开别名，默认留空。别名必须同时位于 `COMPAT_SCHEDULER_MODELS`，并处于 enforce 阶段。仅匹配 User-Agent 以 `deepseek-harness/` 开头、无 query、设置 `stream: true` 的 OpenAI 请求。估算超过剩余同步预算时，单条大输入和长历史均可触发预热，无需打开多轮探测。该别名的 Harness 请求会跳过有损的上下文优化及预裁剪，使预热和重试发送相同的消息和工具；已有协议规范化和输出限额仍生效。
 
-预热使用原凭证走模型权限检查和原路由，发送与正常转发相同的输入，生成上限 1 token，计入上游用量。预热不执行工具、不保留生成内容、不作为用户回答。受异步作业并发、字节数、排队、执行、结果保留时间限制。与普通同步请求不同，预热提交成功后独立运行，不因本次连接结束取消。返回 HTTP 503 `prefix_warming`、`Retry-After: 15` 和 `x-portal-job-id`。可用同一凭证通过下方 status/cancel 接口查询或取消；成功结果为空（204）。重发原请求会复用已热前缀，实际回答仍由正常推理产生。未完成期间相同或仅少量追加的历史合并预热，不共享回答。失败不获得前缀信用，已超模型窗口的输入仍需客户端处理。
+需要只对特定凭证启用时，可继续配置默认关闭的 `COMPAT_SCHEDULER_DSH_WARM`，格式为逗号分隔的 `模型别名:凭证的完整小写SHA256摘要`。这一路径仍要求启用多轮探测，并且请求满足上节的历史条件。两种配置均使用原凭证检查模型可见性，预热 POST 还会经过 LiteLLM 的生成鉴权和分组路由。
+
+预热保留输入，生成上限 1 token，计入上游用量。预热不执行工具、不保留生成正文。提交后后台独立运行，Harness 收到 HTTP 503 `prefix_warming`、`Retry-After: 15` 和 `x-portal-job-id`，可以稍后重发原请求。首次有效输出预算仍为 `SYNC_SECONDS`。同一凭证也可通过下方 status/cancel 接口查询或取消，成功结果为空（204）。只有上游确认处理了输入才记录前缀，实际回答仍由后续正常推理产生。相同或仅少量追加的历史共用一个预热任务。任务受普通异步作业限额约束，终态至少保留一个前缀 TTL，每个凭证最多保留 `PER_KEY` 个预热任务。失败或超出上下文窗口不会获得前缀信用。
 
 ## 客户端协议
 
@@ -89,6 +92,7 @@ curl -fsS -X POST "$PORTAL_URL/v1/chat/completions" \
 | `SHORT_TOKENS` / `SHORT_SLOTS` | 8192 / 8 | 短槽新增输入上限与槽数 |
 | `LONG_SLOTS` / `PROBE_TOKENS` | 1 / 0 | 同步重请求与 async 共用并发槽；可选冷启探测输入上限 |
 | `HISTORY_PROBE_TOKENS` | 0 | 仅多轮流式会话的有限探测输入上限，0 关闭 |
+| `DSH_WARM_MODELS` / `DSH_WARM` | 空 | 允许按预算预热的 Harness 本地模型，及原有凭证与模型级多轮预热授权 |
 | `JOB_SECONDS` / `QUEUE_SECONDS` | 1200 / 900 秒 | 独立后台执行时限与最长排队时间 |
 | `RESULT_SECONDS` | 900 秒 | 终态、结果及幂等索引的保留时间 |
 | `MAX_JOBS` / `PER_KEY` | 24 / 2 | 全部保留条目数，及每 Key 最大排队或运行数 |
