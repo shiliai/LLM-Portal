@@ -743,13 +743,25 @@ async def warm_input(send, url, content, headers, scope, prompt):
     return True
 
 
-async def enqueue_warm(send, scope, prompt, url, wire, headers, key_headers, deadline):
+async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadline):
+    scope, prompt = observation.scope, observation.prompt
     limits = SCHEDULER.limits
     try:
         async with asyncio.timeout_at(deadline):
             await authorize_job(key_headers, scope[2])
         job = SCHEDULER.warm_match(scope, prompt)
+        estimate = SCHEDULER.prefix.estimate(scope, prompt)
+        if estimate.seconds <= deadline - asyncio.get_running_loop().time():
+            observation.estimate = estimate
+            return False
+        if estimate.common > observation.estimate.common and estimate.seconds < limits.sync_seconds:
+            err = scheduler_error(JobError(503, "prefix_ready", "Input cache updated. Retry now."), "openai")
+            err.headers["retry-after"] = "1"
+            err.headers["x-should-retry"] = "true"
+            await emit_response(send, err.status_code, err.raw_headers, err.body)
+            return True
         if job is None:
+            wire = dict(wire)
             for key in ("stream_options", "max_completion_tokens", "stop", "stop_sequences", "best_of"):
                 wire.pop(key, None)
             wire.update(stream=False, n=1, max_tokens=1, timeout=limits.job_seconds)
@@ -763,8 +775,9 @@ async def enqueue_warm(send, scope, prompt, url, wire, headers, key_headers, dea
                 return await warm_input(collect, url, content, headers, scope, prompt)
 
             digest = hashlib.sha256(prompt.root + prompt.messages).digest()
-            job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform)
-            job.warm_prompt = prompt
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform, warm_prompt=prompt)
         if job.state in ("queued", "running"):
             err = scheduler_error(JobError(503, "prefix_warming",
                                   "Local input cache is warming. Retry this conversation after 15 seconds."), "openai")
@@ -774,19 +787,16 @@ async def enqueue_warm(send, scope, prompt, url, wire, headers, key_headers, dea
             err.headers["x-portal-job-status"] = job.state
         elif job.error == "context_length_exceeded":
             err = scheduler_error(JobError(400, job.error, "Input exceeds the model context."), "openai")
-        elif job.state == "succeeded" and SCHEDULER.prefix.estimate(scope, prompt).seconds < limits.sync_seconds:
-            err = scheduler_error(JobError(503, "prefix_ready", "Input cache updated. Retry now."), "openai")
-            err.headers["retry-after"] = "1"
-            err.headers["x-should-retry"] = "true"
         elif job.state == "succeeded":
-            err = scheduler_error(JobError(400, "async_required", "Prefix no longer reusable. Submit an async job."), "openai")
+            err = scheduler_error(JobError(400, "async_required", "The remaining input exceeds the synchronous budget."), "openai")
         else:
             err = scheduler_error(JobError(502, job.error or "warm_cancelled", "Local prefill did not complete."), "openai")
     except TimeoutError:
-        err = scheduler_error(JobError(504, "first_output_timeout", "Authorization exceeded the deadline."), "openai")
+        err = scheduler_error(JobError(504, "first_output_timeout", "The synchronous first-output budget expired."), "openai")
     except JobError as exc:
         err = scheduler_error(exc, "openai")
     await emit_response(send, err.status_code, err.raw_headers, err.body)
+    return True
 
 
 async def emit_response(send, status, headers, body):
@@ -800,7 +810,7 @@ async def emit_scheduler_error(send, proto, status, code, message):
 
 
 def scheduled_proxy(request, url, proto, body, original, forwarded, headers, additions, started, owner,
-                    key_headers, job_action, credential, request_id, inline_system):
+                    key_headers, job_action, credential, request_id, inline_system, dsh_warm_mode):
     model = body["model"]
     scope = (owner, proto, model)
     async_job = job_action == "submit"
@@ -810,6 +820,21 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     except (ValueError, RecursionError):
         return scheduler_error(JobError(400, "invalid_scheduled_body", "Provide valid JSON for the configured model."),
                                proto)
+    if job_action == "auto":
+        auto_key = request.headers.get("idempotency-key", "")
+        if not JOB_IDEMPOTENCY.fullmatch(auto_key):
+            return scheduler_error(JobError(400, "job_idempotency_required", "Supply a valid Idempotency-Key."), proto)
+        # A completed job can itself make this retry look hot. Preserve its
+        # identity and run the normal fingerprint and authorization checks.
+        SCHEDULER.sweep()
+        existing = (scope, hashlib.sha256(auto_key.encode()).hexdigest()) in SCHEDULER.ids
+        estimate = observation.estimate
+        remaining = SCHEDULER.limits.sync_seconds - (time.monotonic() - started)
+        fresh = estimate.total - estimate.common if SCHEDULER.limits.prefix_credit else estimate.total
+        occupied = fresh > SCHEDULER.limits.short_tokens and SCHEDULER.long >= SCHEDULER.limits.long_slots
+        async_job = existing or estimate.seconds > remaining or occupied
+        if async_job:
+            observation.mode = "async"
     wire = dict(body)
     wire.update(num_retries=0, max_retries=0, disable_fallbacks=True, model_group_retry_policy={},
                 fallbacks=[], context_window_fallbacks=[], content_policy_fallbacks=[])
@@ -863,13 +888,12 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     async def synchronous(send):
         history_id = observation.prompt.history_probe(body, SCHEDULER.limits)
         remaining = deadline - asyncio.get_running_loop().time()
-        if (history_id is not None and proto == "openai" and 0 < remaining < observation.estimate.seconds
-                and f"{model}:{owner}" in SCHEDULER.limits.dsh_warm
-                and request.headers.get("user-agent", "").lower().startswith("deepseek-harness/")
-                and not request.url.query):
-            observation.decision("history_warm")
-            await enqueue_warm(send, scope, observation.prompt, url, wire, scheduled_headers, key_headers, deadline)
-            return
+        if (0 < remaining < observation.estimate.seconds
+                and (dsh_warm_mode == "dsh_warm" or (dsh_warm_mode == "history_warm" and history_id is not None))):
+            observation.decision(dsh_warm_mode)
+            if await enqueue_warm(send, observation, url, wire, scheduled_headers, key_headers, deadline):
+                return
+            remaining = deadline - asyncio.get_running_loop().time()
         lane = SCHEDULER.try_sync(scope, observation.estimate, remaining, history_id)
         probing = lane == "long" and observation.estimate.seconds > remaining
         observation.decision("probe" if probing else lane)
@@ -1026,7 +1050,7 @@ async def compat_proxy(request: Request) -> Response:
         return scheduler_error(JobError(503, "jobs_disabled", "Async jobs are unavailable while scheduling is disabled or observing."),
                                proto)
     try:
-        if job_action == "submit":
+        if job_action in ("submit", "auto"):
             raw = await limited_job_body(request, SCHEDULER.limits.max_request)
         elif job_action:
             return await job_control(request, proto, job_action)
@@ -1047,6 +1071,8 @@ async def compat_proxy(request: Request) -> Response:
         parsed = None
     model = parsed.get("model") if isinstance(parsed, dict) else None
     mode = SCHEDULER.mode(model) if is_generation else "off"
+    if job_action == "auto" and (mode != "enforce" or model not in SCHEDULER.limits.auto_models):
+        return scheduler_error(JobError(400, "job_model_unavailable", "Automatic jobs are disabled for this model."), proto)
     if mode != "enforce" and job_action == "submit":
         return scheduler_error(JobError(400, "job_model_unavailable",
                                         "Async jobs require an explicitly enabled local model."), proto)
@@ -1065,6 +1091,13 @@ async def compat_proxy(request: Request) -> Response:
             validate_scheduled_body(parsed)
         except JobError as exc:
             return scheduler_error(exc, proto)
+    dsh_warm_mode = None
+    if (mode == "enforce" and not job_action and proto == "openai" and not query and parsed.get("stream") is True
+            and request.headers.get("user-agent", "").lower().startswith("deepseek-harness/")):
+        if model in SCHEDULER.limits.dsh_warm_models:
+            dsh_warm_mode = "dsh_warm"
+        elif f"{model}:{owner}" in SCHEDULER.limits.dsh_warm:
+            dsh_warm_mode = "history_warm"
     await LIVE_REQUESTS.describe(request.scope.get("live_request_id"),
                                  model=parsed.get("model") if isinstance(parsed, dict) else "",
                                  streaming=isinstance(parsed, dict) and parsed.get("stream") is True,
@@ -1083,10 +1116,11 @@ async def compat_proxy(request: Request) -> Response:
         sys_info = normalize_anthropic_messages(parsed) if proto == "anthropic" else None
         dsml_info = normalize_dsml_history(parsed) if proto == "openai" else None
         dsh_info = None
-        if not job_action and DSH_PRUNE.enabled_for(credential, request.headers.get("user-agent")):
+        preserve_input = job_action or dsh_warm_mode == "dsh_warm"
+        if not preserve_input and DSH_PRUNE.enabled_for(credential, request.headers.get("user-agent")):
             dsh_info = apply_dsh_prune(parsed, proto, DSH_PRUNE)
         optimization_info = {"enabled": False}
-        if not job_action:
+        if not preserve_input:
             parsed, optimization_info = OPTIMIZER.transform(parsed, credential)
         cap_info = clamp_max_tokens(parsed, proto, MAX_TOKENS_CAPS)
         # count_tokens 不生成，没有思考可限
@@ -1151,7 +1185,7 @@ async def compat_proxy(request: Request) -> Response:
         additions.append((b"x-portal-thinking-budget", str(budget_info["budget"]).encode()))
     if mode == "enforce":
         return scheduled_proxy(request, url, proto, parsed, raw, out_body, fwd, additions, started,
-                               owner, key_headers, job_action, credential, request_id, inline_system)
+                               owner, key_headers, job_action, credential, request_id, inline_system, dsh_warm_mode)
     observer = None
     if mode == "observe":
         try:

@@ -2,6 +2,7 @@
 """group_routing effort 归一化单测（本地无 litellm 包：注入桩模块后加载被测文件）。"""
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
 from pathlib import Path
@@ -126,3 +127,46 @@ def test_apply_object_form_sets_metadata_attr():
     m._apply("home", data)
     assert data.metadata["tags"] == ["home"]
     assert data.metadata["spend_logs_metadata"] == {"effort": "budget:1024"}
+
+
+def test_stickiness_preserves_group_policy_and_follows_failover(monkeypatch):
+    m = _hook()
+    hook = m.GroupRoutingHook()
+    a, b = [{"model_info": {"id": name}, "litellm_params": {"tags": ["home"]}} for name in ("a", "b")]
+    prompt = [{"role": "user", "content": "first message"}]
+    request = {"metadata": {"user_api_key_hash": "owner"}}
+
+    def select(pool, messages=prompt, kwargs=request):
+        return asyncio.run(hook.async_filter_deployments("local", pool, messages, kwargs))
+
+    monkeypatch.setattr(m, "STICKY_MODELS", frozenset())
+    assert select([a, b]) == [a, b]
+    monkeypatch.setattr(m, "STICKY_MODELS", {"local"})
+    assert select([a, b], kwargs={}) == [a, b]
+    assert select([a, b], messages=[]) == [a, b]
+    assert select([]) == []
+    selected, = select([a, b])
+    other = b if selected is a else a
+    assert select([b, a], prompt + [{"role": "user", "content": "next"}]) == [selected]
+    assert select([other]) == [other]
+    assert select([a, b]) == [other]
+    assert "first message" not in repr(hook._pins) and "owner" not in repr(hook._pins)
+    assert select([a, b], kwargs={**request, "_excluded_deployment_ids": ["a"]}) == [a, b]
+    for field, value in (("tags", ["elsewhere"]), ("order", 2)):
+        with monkeypatch.context() as patch:
+            patch.setitem(b["litellm_params"], field, value)
+            assert select([a, b]) == [a, b]
+    hook._pins[next(iter(hook._pins))] = (0, other["model_info"]["id"])
+    assert select([a, b]) == [selected]
+
+
+def test_affinity_separates_sessions_and_credentials():
+    m = _hook()
+
+    def key(owner, session, model="local", text="hello"):
+        return m._session_digest(model, [{"role": "user", "content": text}],
+                                 {"litellm_metadata": {"user_api_key_hash": owner, "session_id": session}})
+
+    assert key("one", "A") == key("one", "A", text="edited")
+    assert len({key("one", "A"), key("two", "A"), key("one", "B"), key("one", "A", "other"),
+                key("one", None), key("one", None, text="edited")}) == 6

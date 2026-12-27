@@ -47,6 +47,7 @@ def read_segments(raw: str) -> tuple[tuple[float, float], ...]:
 class Limits:
     mode: str = "off"
     models: frozenset[str] = frozenset()
+    auto_models: frozenset[str] = frozenset()
     sync_seconds: float = 60
     observe_seconds: int = 0
     base_seconds: float = 2
@@ -58,6 +59,7 @@ class Limits:
     probe_tokens: int = 0
     history_probe_tokens: int = 0
     dsh_warm: frozenset[str] = frozenset()
+    dsh_warm_models: frozenset[str] = frozenset()
     short_slots: int = 8
     long_slots: int = 1
     job_seconds: int = 1200
@@ -80,6 +82,8 @@ class Limits:
         number = env_number
         return cls(
             mode=mode, models=models,
+            auto_models=frozenset(s.strip() for s in os.environ.get("COMPAT_SCHEDULER_AUTO_MODELS", "").split(",")
+                                  if s.strip() in models),
             sync_seconds=number("SYNC_SECONDS", 60, 0.01, 60, float),
             observe_seconds=number("OBSERVE_SECONDS", 0, 0, 86400),
             base_seconds=number("BASE_SECONDS", 2, 0, 60, float),
@@ -91,6 +95,8 @@ class Limits:
             probe_tokens=number("PROBE_TOKENS", 0, 0, 1000000),
             history_probe_tokens=number("HISTORY_PROBE_TOKENS", 0, 0, 1048576),
             dsh_warm=frozenset(v.strip() for v in os.environ.get("COMPAT_SCHEDULER_DSH_WARM", "").split(",") if v.strip()),
+            dsh_warm_models=frozenset(s.strip() for s in os.environ.get("COMPAT_SCHEDULER_DSH_WARM_MODELS", "").split(",")
+                                      if s.strip() in models),
             short_slots=number("SHORT_SLOTS", 8, 1, 64),
             long_slots=number("LONG_SLOTS", 1, 1, 8),
             job_seconds=number("JOB_SECONDS", 1200, 1, 7200),
@@ -396,7 +402,8 @@ class Scheduler:
             self.long -= 1
             self.sweep()
 
-    def submit(self, scope: Scope, idem: str, fingerprint: bytes, size: int, operation: JobOperation):
+    def submit(self, scope: Scope, idem: str, fingerprint: bytes, size: int, operation: JobOperation,
+               *, warm_prompt: Prompt | None = None):
         self.sweep()
         prior_id = self.ids.get((scope, idem))
         if prior_id is not None:
@@ -406,14 +413,16 @@ class Scheduler:
             return previous
         if size > self.limits.max_request:
             raise JobError(413, "job_request_too_large", "The submitted request exceeds the async request byte limit.")
+        key_jobs = [job for job in self.jobs.values() if job.scope[0] == scope[0]]
         if (self.stopping or len(self.jobs) >= self.limits.max_jobs
-                or sum(job.scope[0] == scope[0] and job.state in {"queued", "running", "cancelling"}
-                       for job in self.jobs.values()) >= self.limits.per_key
+                or sum(job.state in {"queued", "running", "cancelling"} for job in key_jobs) >= self.limits.per_key
+                or (warm_prompt is not None
+                    and sum(job.warm_prompt is not None for job in key_jobs) >= self.limits.per_key)
                 or self.retained + size > self.limits.max_bytes):
             raise JobError(429, "job_queue_full", "Async capacity is full. Poll an existing job or try again later.")
         now = self.clock()
         job = Job(secrets.token_urlsafe(24), scope, idem, fingerprint, now + self.limits.queue_seconds,
-                  size, operation, now)
+                  size, operation, now, warm_prompt=warm_prompt)
         self.jobs[job.id] = job
         self.ids[(scope, idem)] = job.id
         self.retained += size
@@ -430,17 +439,19 @@ class Scheduler:
     def warm_match(self, scope: Scope, prompt: Prompt) -> Job | None:
         # Harness 会在重发时追加报错或新消息。近似匹配仅合并预热，不授予前缀信用。
         self.sweep()
+        similar = None
         for job in reversed(self.jobs.values()):
             old = job.warm_prompt
             if job.scope != scope or old is None or old.root != prompt.root:
                 continue
-            overlap = old.overlap_bytes(prompt) / self.limits.bytes_per_token
-            if old.messages == prompt.messages or (
-                overlap >= 0.9 * max(old.tokens, prompt.tokens)
-                and max(old.tokens, prompt.tokens) - overlap <= self.limits.short_tokens
-            ):
+            if old.messages == prompt.messages:
                 return job
-        return None
+            if similar is None:
+                overlap = old.overlap_bytes(prompt) / self.limits.bytes_per_token
+                total = max(old.tokens, prompt.tokens)
+                if overlap >= 0.9 * total and total - overlap <= self.limits.short_tokens:
+                    similar = job
+        return similar
 
     def cancel(self, job: Job):
         if job.state == "queued":
@@ -458,7 +469,10 @@ class Scheduler:
         job.operation = None
         job.state, job.result, job.error = state, result, error
         now = self.clock()
-        job.expires = now + self.limits.result_seconds
+        retention = self.limits.result_seconds
+        if job.warm_prompt is not None:
+            retention = max(retention, self.limits.prefix_ttl)
+        job.expires = now + retention
         if self.report is not None:
             self.report("compat.scheduler.job_finished", protocol=job.scope[1], model=job.scope[2],
                         outcome=state, error_code=error,

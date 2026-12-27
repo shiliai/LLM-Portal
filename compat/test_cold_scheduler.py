@@ -429,7 +429,45 @@ DSH = {**HEADERS, "user-agent": "deepseek-harness/0.2"}
 WARM = frozenset({MODEL + ":" + hashlib.sha256(SECRET.encode()).hexdigest()})
 
 
-def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys):
+def test_auto_cold_then_hot_and_retry(monkeypatch):
+    async def test():
+        calls = []
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            calls.append(json.loads(req.content)["messages"])
+            return httpx.Response(200, json=OPENAI_RESULT)
+        headers = {**submit_headers(), "x-portal-job-action": "auto"}
+        cold = payload("x" * 410000)
+        async with gateway(monkeypatch, upstream) as (http, _, _):
+            assert (await http.post(OPENAI, headers=headers, json=cold)).status_code == 400
+        async with gateway(monkeypatch, upstream, auto_models=frozenset({MODEL})) as (http, sched, _):
+            bad = await http.post(OPENAI, headers={**HEADERS, "x-portal-job-action": "auto"}, json=cold)
+            assert bad.status_code == 400 and not calls
+            pending = await http.post(OPENAI, headers=headers, json=cold)
+            assert pending.status_code == 202
+            job_id = pending.json()["job_id"]
+            await until(lambda: sched.jobs[job_id].state == "succeeded")
+            again = await http.post(OPENAI, headers=headers, json=cold)
+            assert again.json()["job_id"] == job_id
+            assert (await http.post(OPENAI, headers=headers, json=payload())).status_code == 409
+            assert calls == [cold["messages"]]
+            follow = {**cold, "messages": [*cold["messages"], {"role": "user", "content": "go"}]}
+            hot = await http.post(OPENAI, headers={**headers, "idempotency-key": "hot"}, json=follow)
+            assert hot.status_code == 200 and len(calls) == 2
+            sched.jobs[job_id].expires = 0
+            after_expiry = await http.post(OPENAI, headers=headers, json=cold)
+            assert after_expiry.status_code == 200 and job_id not in sched.jobs and len(calls) == 3
+            sched.long = 1
+            queued = await http.post(OPENAI, headers={**headers, "idempotency-key": "busy"}, json=payload("b" * 50000))
+            assert queued.status_code == 202 and len(calls) == 3
+            assert (await http.post(OPENAI, headers={**headers, "idempotency-key": "short"}, json=payload())).status_code == 200
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("warm_mode", ["legacy", "model_history", "model_single"])
+def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
     async def test():
         release = asyncio.Event()
         calls = []
@@ -439,37 +477,54 @@ def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys):
             if req.method == "GET":
                 return httpx.Response(200, json={"data": [{"id": MODEL}]})
             body = json.loads(req.content)
-            calls.append(len(body["messages"]))
+            calls.append(body["messages"])
             if not body["stream"]:
                 assert body["max_tokens"] == body["n"] == 1 and body["num_retries"] == 0
                 assert "stream_options" not in body and "max_completion_tokens" not in body
                 assert req.headers["x-litellm-enable-message-redaction"] == "true"
                 await release.wait()
-                return httpx.Response(200, json={**OPENAI_RESULT, "usage": {"prompt_tokens": 175029, "completion_tokens": 1}})
+                return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "warm-only"}}],
+                                                  "usage": {"prompt_tokens": 175029, "completion_tokens": 1}})
             assert body["max_completion_tokens"] == 64
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=OPENAI_FIRST + OPENAI_DONE)
 
-        async with gateway(monkeypatch, upstream, dsh_warm=WARM, history_probe_tokens=750000,
+        settings = (dict(dsh_warm=WARM, history_probe_tokens=750000) if warm_mode == "legacy"
+                    else dict(dsh_warm_models=frozenset({MODEL})))
+        async with gateway(monkeypatch, upstream, **settings, per_key=1,
                            sync_seconds=0.2, segments=((math.inf, 200000),), base_seconds=0) as (http, sched, _):
-            def data(n):
-                return {**history(n), "max_completion_tokens": 64, "stream_options": {"include_usage": True}}
-            pending = await http.post(OPENAI, json=data(1234), headers=DSH)
+            request = payload("x" * 900000, stream=True) if warm_mode == "model_single" else history(1234)
+            request.update(max_completion_tokens=64, stream_options={"include_usage": True})
+            continuation = {**request, "messages": [*request["messages"], *history(2)["messages"]]}
+            if warm_mode != "legacy":
+                def reject_optimizer(*_args):
+                    pytest.fail("automatic Harness prefill must preserve context")
+                monkeypatch.setattr(cp.OPTIMIZER, "transform", reject_optimizer)
+            pending = await http.post(OPENAI, json=request, headers=DSH)
             assert pending.status_code == 503 and pending.headers["retry-after"] == "15"
             assert pending.headers["x-portal-error-code"] == "prefix_warming"
+            assert b"warm-only" not in pending.content
             jid = pending.headers["x-portal-job-id"]
             await asyncio.sleep(0.22)
-            repeat = await http.post(OPENAI, json=data(1236), headers=DSH)
+            repeat = await http.post(OPENAI, json=continuation, headers=DSH)
             assert repeat.headers["x-portal-job-id"] == jid
-            assert calls == [1234] and not sched.prefix.records and sched.long == 1
+            assert calls == [request["messages"]] and not sched.prefix.records and sched.long == 1
             assert (await http.post(OPENAI, headers=control_headers(jid, "status", "other"))).status_code == 404
             release.set()
             await until(lambda: sched.long == 0)
             assert sched.jobs[jid].state == "succeeded" and sched.jobs[jid].operation is None
             result = await http.post(OPENAI, headers=control_headers(jid, "result"))
             assert result.status_code == 204 and not result.content
-            follow = await http.post(OPENAI, json=data(1236), headers=DSH)
-            assert follow.status_code == 200 and calls == [1234, 1236]
+            follow = await http.post(OPENAI, json=continuation, headers=DSH)
+            assert follow.status_code == 200 and follow.content == OPENAI_FIRST + OPENAI_DONE
+            assert calls == [request["messages"], continuation["messages"]]
             assert sched.retained == len(sched.jobs[jid].warm_prompt.messages)
+            if warm_mode != "legacy":
+                sched.prefix.records.clear()
+                cache_miss = await http.post(OPENAI, json=request, headers=DSH)
+                assert cache_miss.status_code == 400 and cache_miss.headers["x-should-retry"] == "false"
+                distinct = await http.post(OPENAI, json=payload("y" * 900000, stream=True), headers=DSH)
+                assert distinct.status_code == 429 and distinct.headers["x-portal-error-code"] == "job_queue_full"
+                assert len(sched.jobs) == 1 and len(calls) == 2
             sched.jobs[jid].expires = 0
             sched.sweep()
             assert sched.retained == 0
@@ -520,8 +575,42 @@ def test_dsh_prewarm_requires_exact_scope_and_history(monkeypatch):
     asyncio.run(test())
 
 
+def test_dsh_warm_models_only_admits_authorized_openai_streams(monkeypatch):
+    monkeypatch.setenv("COMPAT_SCHEDULER_MODE", "enforce")
+    monkeypatch.setenv("COMPAT_SCHEDULER_MODELS", MODEL)
+    assert not Limits.from_env().dsh_warm_models
+    monkeypatch.setenv("COMPAT_SCHEDULER_DSH_WARM_MODELS", f" {MODEL} , unconfigured-model ")
+    warm_models = Limits.from_env().dsh_warm_models
+    assert warm_models == {MODEL}
+
+    async def test():
+        incoming = []
+
+        async def upstream(req):
+            incoming.append((req.method, req.url.path))
+            assert req.method == "GET" and req.headers["authorization"] == "Bearer denied"
+            return httpx.Response(200, json={"data": []})
+
+        request = payload("z" * 410000, stream=True)
+        async with gateway(monkeypatch, upstream, dsh_warm_models=warm_models) as (http, sched, _):
+            for path, headers, data in [(OPENAI, HEADERS, request), (OPENAI + "?extra=1", DSH, request),
+                                        (ANTHROPIC, DSH, request), (OPENAI, DSH, {**request, "stream": False})]:
+                refused = await http.post(path, json=data, headers=headers)
+                assert refused.status_code == 400 and refused.headers["x-portal-error-code"] == "async_required"
+            assert not incoming and not sched.jobs
+            refused = await http.post(OPENAI, json=request, headers={**DSH, "Authorization": "Bearer denied"})
+            assert refused.status_code == 403 and refused.headers["x-portal-error-code"] == "job_model_denied"
+            assert incoming == [("GET", "/v1/models")] and not sched.jobs
+
+    asyncio.run(test())
+
+
 @pytest.mark.parametrize("path", (OPENAI, ANTHROPIC))
-def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys, path):
+@pytest.mark.parametrize("action", ("submit", "auto"))
+def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys, path, action):
+    def headers(key=SECRET):
+        return {**submit_headers(key), "x-portal-job-action": action}
+
     async def test():
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -549,9 +638,9 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys,
             assert request.headers.get("x-litellm-enable-message-redaction") == "true"
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ByteStream(chunks))
 
-        async with gateway(monkeypatch, upstream) as (http, scheduler, _):
+        async with gateway(monkeypatch, upstream, auto_models=frozenset({MODEL}), sync_seconds=10) as (http, scheduler, _):
             for key, code in (("invalid", 401), ("no-model", 403)):
-                refused = await http.post(path, json=payload(original), headers=submit_headers(key))
+                refused = await http.post(path, json=payload(original), headers=headers(key))
                 assert refused.status_code == code
             assert not scheduler.jobs and not calls
             name = "fixture_user_tool_name"
@@ -563,13 +652,13 @@ def test_async_job_lossless_auth_dedup_and_stream_retrieval(monkeypatch, capsys,
                 tools = [{"type": "function", "function": {"name": name, "parameters": schema}}]
                 choice = "required"
             req = payload(original, stream=True, tools=tools, tool_choice=choice)
-            pending = await http.post(path, json=req, headers=submit_headers())
+            pending = await http.post(path, json=req, headers=headers())
             assert pending.status_code == 202
             job_id = pending.json()["job_id"]
             await entered.wait()
-            repeat = await http.post(path, json=req, headers=submit_headers())
+            repeat = await http.post(path, json=req, headers=headers())
             assert repeat.json()["job_id"] == job_id
-            changed = await http.post(path, json={**req, "temperature": 0.42}, headers=submit_headers())
+            changed = await http.post(path, json={**req, "temperature": 0.42}, headers=headers())
             assert changed.status_code == 409
             for action in ("status", "result", "cancel"):
                 assert (await http.post(path, headers=control_headers(job_id, action, "other-tenant"))).status_code == 404
