@@ -137,6 +137,9 @@ class Prompt:
     root: bytes
     messages: bytes
     tokens: int
+    message_bytes: int
+    system_bytes: int
+    first_user: bytes | None
 
     def overlap_bytes(self, other: Prompt) -> int:
         common = 0
@@ -145,6 +148,23 @@ class Prompt:
                 break
             common += left[1] + 1
         return common
+
+    def warm_overlap(self, other: Prompt, limits: Limits) -> int:
+        """Rank near-identical in-flight retries only. Never use this for KV credit."""
+        # Harness may refresh an earlier message and append a failure/continuation.
+        # Compare aligned digests, excluding shared tools and system text from the
+        # denominator so they neither inflate the delta nor identify a conversation.
+        if self.first_user is None or self.first_user != other.first_user:
+            return 0
+        total = max(self.message_bytes, other.message_bytes) - self.system_bytes
+        if total <= 0:
+            return 0
+        common = sum(left[1] + 1 for left, right in zip(
+            ENTRY.iter_unpack(self.messages), ENTRY.iter_unpack(other.messages)
+        ) if left == right) - self.system_bytes
+        if common >= 0.9 * total and total - common <= limits.short_tokens * limits.bytes_per_token:
+            return common
+        return 0
 
     def history_probe(self, body: dict, limits: Limits) -> bytes | None:
         # 只探测多轮流式续写，不把单条大输入或刚追加的大文件送去试算。
@@ -177,9 +197,19 @@ def prompt_from_body(body: dict, bytes_per_token: float, inline_system: bytes = 
     ]
     entries = bytearray()
     total = token_cost({key: value for key, value in body.items() if key not in output_options}, bytes_per_token)
+    message_bytes = system_bytes = 0
+    first_user = None
     for message in messages:
-        entries.extend(ENTRY.pack(hashlib.sha256(canonical(message)).digest(), token_cost(message, 1)))
-    return Prompt(hashlib.sha256(canonical([head, system]) + inline_system).digest(), bytes(entries), total)
+        size = token_cost(message, 1)
+        digest = hashlib.sha256(canonical(message)).digest()
+        entries.extend(ENTRY.pack(digest, size))
+        message_bytes += size + 1
+        if first_user is None and isinstance(message, dict) and message.get("role") == "user":
+            first_user = digest
+        if isinstance(message, dict) and message.get("role") in ("system", "developer"):
+            system_bytes += size + 1
+    return Prompt(hashlib.sha256(canonical([head, system]) + inline_system).digest(), bytes(entries),
+                  total, message_bytes, system_bytes, first_user)
 
 
 def echoed_assistant(body: dict, proto: str) -> dict | None:
@@ -201,7 +231,8 @@ def extended_prompt(prompt: Prompt, assistant: dict | None, bytes_per_token: flo
         return prompt
     size = token_cost(assistant, 1)
     return Prompt(prompt.root, prompt.messages + ENTRY.pack(hashlib.sha256(canonical(assistant)).digest(), size),
-                  prompt.tokens + math.ceil(size / bytes_per_token))
+                  prompt.tokens + math.ceil(size / bytes_per_token), prompt.message_bytes + size + 1,
+                  prompt.system_bytes, prompt.first_user)
 
 
 @dataclass(frozen=True)
@@ -413,12 +444,9 @@ class Scheduler:
             return previous
         if size > self.limits.max_request:
             raise JobError(413, "job_request_too_large", "The submitted request exceeds the async request byte limit.")
-        key_jobs = [job for job in self.jobs.values() if job.scope[0] == scope[0]]
-        if (self.stopping or len(self.jobs) >= self.limits.max_jobs
-                or sum(job.state in {"queued", "running", "cancelling"} for job in key_jobs) >= self.limits.per_key
-                or (warm_prompt is not None
-                    and sum(job.warm_prompt is not None for job in key_jobs) >= self.limits.per_key)
-                or self.retained + size > self.limits.max_bytes):
+        active = sum(job.scope[0] == scope[0] and job.state in {"queued", "running", "cancelling"}
+                     for job in self.jobs.values())
+        if self.stopping or active >= self.limits.per_key or not self._make_room(size):
             raise JobError(429, "job_queue_full", "Async capacity is full. Poll an existing job or try again later.")
         now = self.clock()
         job = Job(secrets.token_urlsafe(24), scope, idem, fingerprint, now + self.limits.queue_seconds,
@@ -428,6 +456,29 @@ class Scheduler:
         self.retained += size
         self.dispatch()
         return job
+
+    def _make_room(self, size: int) -> bool:
+        # Only warm metadata is expendable. Keep explicit results and their
+        # idempotency records intact, and don't evict anything on a rejected submit.
+        count, retained = len(self.jobs), self.retained + size
+        victims = []
+        for job in self.jobs.values():
+            if count < self.limits.max_jobs and retained <= self.limits.max_bytes:
+                break
+            if job.warm_prompt is not None and job.task is None and job.state in {"succeeded", "failed", "cancelled"}:
+                victims.append(job)
+                count -= 1
+                retained -= job.retained_bytes
+        if count >= self.limits.max_jobs or retained > self.limits.max_bytes:
+            return False
+        for job in victims:
+            self._forget(job)
+        return True
+
+    def _forget(self, job: Job):
+        self.retained -= job.retained_bytes
+        self.ids.pop((job.scope, job.idem))
+        del self.jobs[job.id]
 
     def lookup(self, job_id: str, owner: str, proto: str) -> Job:
         self.sweep()
@@ -439,18 +490,17 @@ class Scheduler:
     def warm_match(self, scope: Scope, prompt: Prompt) -> Job | None:
         # Harness 会在重发时追加报错或新消息。近似匹配仅合并预热，不授予前缀信用。
         self.sweep()
-        similar = None
+        similar, best = None, 0
         for job in reversed(self.jobs.values()):
             old = job.warm_prompt
             if job.scope != scope or old is None or old.root != prompt.root:
                 continue
             if old.messages == prompt.messages:
                 return job
-            if similar is None:
-                overlap = old.overlap_bytes(prompt) / self.limits.bytes_per_token
-                total = max(old.tokens, prompt.tokens)
-                if overlap >= 0.9 * total and total - overlap <= self.limits.short_tokens:
-                    similar = job
+            if job.state in {"queued", "running"}:
+                overlap = old.warm_overlap(prompt, self.limits)
+                if overlap > best:
+                    similar, best = job, overlap
         return similar
 
     def cancel(self, job: Job):
@@ -488,9 +538,7 @@ class Scheduler:
             if job.state == "queued":
                 self.finish(job, "failed", error="job_queue_expired")
             else:
-                self.retained -= job.retained_bytes
-                self.ids.pop((job.scope, job.idem))
-                del self.jobs[job.id]
+                self._forget(job)
         self.dispatch()
 
     def dispatch(self):

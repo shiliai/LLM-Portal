@@ -523,13 +523,82 @@ def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
                 cache_miss = await http.post(OPENAI, json=request, headers=DSH)
                 assert cache_miss.status_code == 400 and cache_miss.headers["x-should-retry"] == "false"
                 distinct = await http.post(OPENAI, json=payload("y" * 900000, stream=True), headers=DSH)
-                assert distinct.status_code == 429 and distinct.headers["x-portal-error-code"] == "job_queue_full"
-                assert len(sched.jobs) == 1 and len(calls) == 2
-            sched.jobs[jid].expires = 0
+                assert distinct.status_code == 503 and distinct.headers["x-portal-error-code"] == "prefix_warming"
+                assert distinct.headers["x-portal-job-id"] != jid
+                await until(lambda: sched.long == 0)
+                assert len(sched.jobs) == 2 and len(calls) == 3
+            for job in sched.jobs.values():
+                job.expires = 0
             sched.sweep()
             assert sched.retained == 0
         logs = capsys.readouterr().out
         assert SECRET not in logs and jid not in logs and "compat.scheduler.warmed" in logs
+
+    asyncio.run(test())
+
+
+def test_warm_retry_with_two_conversations_and_large_tool_definitions(monkeypatch):
+    async def test():
+        release = asyncio.Event()
+        posts = []
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            posts.append(json.loads(req.content)["messages"])
+            await release.wait()
+            return httpx.Response(200, json={**OPENAI_RESULT, "usage": {"prompt_tokens": 250000}})
+
+        async with gateway(monkeypatch, upstream, dsh_warm_models={MODEL}, per_key=2,
+                           short_tokens=24576) as (http, sched, _):
+            tools = [{"type": "function", "function": {"name": "search", "description": "x" * 100000}}]
+            a = {**history(1234), "tools": tools}
+            b = {**history(1234, "b"), "tools": tools}
+            first = await http.post(OPENAI, json=a, headers=DSH)
+            second = await http.post(OPENAI, json=b, headers=DSH)
+            assert first.headers["x-portal-job-id"] != second.headers["x-portal-job-id"]
+            for original, pending in [(a, first), (b, second)]:
+                messages = [*original["messages"], {"role": "user", "content": "retry"}]
+                messages[3] = {"role": "assistant", "content": "refreshed"}
+                retry = {**original, "messages": messages}
+                response = await http.post(OPENAI, json=retry, headers=DSH)
+                assert response.status_code == 503
+                assert response.headers["x-portal-job-id"] == pending.headers["x-portal-job-id"]
+            assert sched.long == 1 and len(sched.jobs) == 2 and not sched.prefix.records
+            for change in ({"tools": []}, {"messages": [*history(1, "z")["messages"], *a["messages"][1:]]},
+                           {"messages": [*a["messages"], *payload("z" * 80000)["messages"]]}):
+                refused = await http.post(OPENAI, json={**a, **change}, headers=DSH)
+                assert refused.status_code == 429 and "x-portal-job-id" not in refused.headers
+            release.set()
+            await until(lambda: sched.long == 0)
+            assert posts == [a["messages"], b["messages"]]
+            scope = sched.jobs[second.headers["x-portal-job-id"]].scope
+            modified = prompt_from_body(retry, 3)
+            assert sched.warm_match(scope, modified) is None
+            assert sched.prefix.estimate(scope, modified).common < 1000
+
+    asyncio.run(test())
+
+
+def test_warm_eviction_preserves_active_and_explicit_jobs():
+    async def test():
+        sched = Scheduler(replace(DEFAULT, max_jobs=2, max_bytes=128, per_key=1))
+        scope = ("owner", "openai", MODEL)
+        sched.long = 1
+        prompt = prompt_from_body(payload("input"), 3)
+        explicit = sched.submit(scope, "regular", b"r", 20, None)
+        sched.cancel(explicit)
+        warm = sched.submit(scope, "warm", b"w", 50, None, warm_prompt=prompt)
+        with pytest.raises(JobError, match="capacity"):
+            sched.submit(scope, "busy", b"b", 50, None)
+        sched.cancel(warm)
+        with pytest.raises(JobError, match="capacity"):
+            sched.submit(scope, "huge", b"h", 129, None)
+        assert sched.lookup(warm.id, *scope[:2]) is warm
+        new = sched.submit(scope, "new", b"n", 100, None, warm_prompt=prompt)
+        assert sched.retained == 100 and sched.jobs == {explicit.id: explicit, new.id: new}
+        assert (scope, "warm") not in sched.ids
+        assert sched.submit(scope, "regular", b"r", 20, None) is explicit
 
     asyncio.run(test())
 
