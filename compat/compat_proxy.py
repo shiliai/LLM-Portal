@@ -738,6 +738,7 @@ async def warm_input(send, url, content, headers, scope, prompt):
                 and usage.get("completion_tokens") == 1):
             raise JobError(502, "warm_unconfirmed", "Prefill usage was not confirmed.")
     SCHEDULER.prefix.success(scope, prompt, measured_tokens=usage["prompt_tokens"])
+    SCHEDULER.warm_misses.pop((scope, hashlib.sha256(prompt.root + prompt.messages).digest()), None)
     metric("compat.scheduler.warmed", model=scope[2], prompt_tokens=usage["prompt_tokens"])
     await emit_response(send, 204, [], b"")
     return True
@@ -759,10 +760,11 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
             await authorize_job(key_headers, scope[2])
         job = SCHEDULER.warm_match(scope, prompt)
         estimate = SCHEDULER.prefix.estimate(scope, prompt)
-        if estimate.seconds <= deadline - asyncio.get_running_loop().time():
+        forced = SCHEDULER.needs_rewarm(scope, prompt)
+        if not forced and estimate.seconds <= deadline - asyncio.get_running_loop().time():
             observation.estimate = estimate
             return False
-        if estimate.seconds < observation.estimate.seconds and estimate.seconds <= limits.sync_seconds:
+        if not forced and estimate.seconds < observation.estimate.seconds and estimate.seconds <= limits.sync_seconds:
             return await prefix_ready(send)
         new_warm = job is None
         if new_warm:
@@ -783,7 +785,7 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError
             job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform,
-                                   warm_prompt=prompt, warm_seconds=estimate.seconds)
+                                   warm_prompt=prompt, warm_seconds=limits.seconds(prompt.tokens) if forced else estimate.seconds)
         # Join queued and running jobs, including appended turns. A fuzzy
         # deduplication match is never evidence of a cached prefix.
         if (scope[2] in limits.dsh_warm_models and job.state in ("queued", "running")
@@ -919,8 +921,9 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     async def synchronous(send):
         history_id = observation.prompt.history_probe(body, SCHEDULER.limits)
         remaining = deadline - asyncio.get_running_loop().time()
-        if (0 < remaining < observation.estimate.seconds
-                and (dsh_warm_mode == "dsh_warm" or (dsh_warm_mode == "history_warm" and history_id is not None))):
+        can_warm = dsh_warm_mode == "dsh_warm" or (dsh_warm_mode == "history_warm" and history_id is not None)
+        if (can_warm and remaining > 0 and (remaining < observation.estimate.seconds
+                or SCHEDULER.needs_rewarm(scope, observation.prompt))):
             observation.decision(dsh_warm_mode)
             retry_mode = request.headers.get("x-portal-warm-retry")
             if await enqueue_warm(send, observation, url, wire, scheduled_headers, key_headers, deadline,
@@ -961,7 +964,8 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
 
             try:
                 await execute_scheduled(forward, url, content, scheduled_headers, additions, wants_stream,
-                                        observation, deadline=deadline, result_limit=None, live_id=live_id)
+                                        observation, deadline=deadline, result_limit=None, live_id=live_id,
+                                        rewarm_on_timeout=can_warm)
             except asyncio.CancelledError:
                 observation.mark("cancelled")
                 raise
@@ -976,7 +980,8 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
     return DisconnectAwareResponse(synchronous)
 
 
-async def execute_scheduled(send, url, content, headers, additions, wants_stream, observation, *, deadline, result_limit, live_id=None):
+async def execute_scheduled(send, url, content, headers, additions, wants_stream, observation, *, deadline,
+                            result_limit, live_id=None, rewarm_on_timeout=False):
     proto = observation.scope[1]
     upstream = None
     started_response = False
@@ -1055,7 +1060,11 @@ async def execute_scheduled(send, url, content, headers, additions, wants_stream
     except TimeoutError:
         if deadline is None:
             raise
-        observation.mark("first_output_timeout")
+        rewarm = (rewarm_on_timeout and not started_response and
+                  observation.prompt.tokens > SCHEDULER.limits.short_tokens)
+        if rewarm:
+            SCHEDULER.mark_warm_miss(observation.scope, observation.prompt)
+        observation.mark("first_output_timeout", rewarm_on_retry=rewarm)
         await emit_scheduler_error(send, proto, 504, "first_output_timeout",
                                    "The synchronous first-output budget expired. Use async submission for long inputs.")
         return False

@@ -604,6 +604,52 @@ def test_warm_retry_with_two_conversations_and_large_tool_definitions(monkeypatc
     asyncio.run(test())
 
 
+def test_dsh_stale_prefix_timeout_then_one_shared_rewarm(monkeypatch):
+    async def test():
+        calls, release = [], asyncio.Event()
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            body = json.loads(req.content)
+            calls.append(body["stream"])
+            if len(calls) == 1:
+                await asyncio.sleep(5)
+            if not body["stream"]:
+                await release.wait()
+                return httpx.Response(200, json={**OPENAI_RESULT, "usage": {
+                    "prompt_tokens": 162299, "completion_tokens": 1}})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=OPENAI_FIRST + OPENAI_DONE)
+
+        async with gateway(monkeypatch, upstream, dsh_warm_models={MODEL}, sync_seconds=0.25,
+                           base_seconds=0, segments=((math.inf, 200000),)) as (http, sched, _):
+            scope = (hashlib.sha256(SECRET.encode()).hexdigest(), "openai", MODEL)
+            body = payload("a" * 550000, stream=True)
+            sched.prefix.success(scope, prompt_from_body(body, 3))
+            body["messages"].append({"role": "user", "content": "b" * 60000})
+            headers = {**DSH, "X-Portal-Warm-Retry": "status-v1"}
+            prompt = prompt_from_body(body, 3)
+            assert (await http.post(OPENAI, json=body, headers=headers)).status_code == 504
+            assert sched.needs_rewarm(scope, prompt)
+            assert not sched.needs_rewarm(("other", *scope[1:]), prompt)
+            assert not sched.needs_rewarm(scope, prompt_from_body(payload("other"), 3))
+            first = await http.post(OPENAI, json=body, headers=headers)
+            second = await http.post(OPENAI, json=body, headers=headers)
+            assert first.status_code == second.status_code == 503
+            assert first.json()["error"]["job_id"] == second.json()["error"]["job_id"]
+            release.set()
+            await until(lambda: sched.long == 0)
+            assert not sched.needs_rewarm(scope, prompt)
+            assert (await http.post(OPENAI, json=body, headers=headers)).status_code == 200
+            assert calls == [True, False, True]
+            sched.mark_warm_miss(scope, prompt)
+            assert sched.warm_match(scope, prompt) is None
+            sched.clock = lambda: math.inf
+            assert not sched.needs_rewarm(scope, prompt)
+
+    asyncio.run(test())
+
+
 def test_harness_disconnect_only_detaches_waiter(monkeypatch):
     async def test():
         started, release, disconnect = asyncio.Event(), asyncio.Event(), asyncio.Event()
