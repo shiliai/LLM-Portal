@@ -751,7 +751,7 @@ async def prefix_ready(send):
     return True
 
 
-async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadline, *, retry_eta):
+async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadline, *, retry_mode):
     scope, prompt = observation.scope, observation.prompt
     limits = SCHEDULER.limits
     try:
@@ -784,13 +784,17 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
                 raise TimeoutError
             job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform,
                                    warm_prompt=prompt, warm_seconds=estimate.seconds)
-        # Older Harness builds ignore Retry-After. Join a fast prefill within
-        # the original deadline; asyncio.wait never cancels the shared task.
-        if (scope[2] in limits.dsh_warm_models and job.state == "running"
-                and job.task is not None and job.warm_prompt.messages == prompt.messages):
-            grace = min(12 if new_warm or retry_eta else 40, deadline - asyncio.get_running_loop().time() - 15)
+        # Join queued and running jobs, including appended turns. A fuzzy
+        # deduplication match is never evidence of a cached prefix.
+        if (scope[2] in limits.dsh_warm_models and job.state in ("queued", "running")
+                and prompt.messages.startswith(job.warm_prompt.messages)):
+            grace = min(12 if new_warm or retry_mode in ("eta-v1", "status-v1") else 40,
+                        deadline - asyncio.get_running_loop().time() - 15)
             if grace > 0:
-                await asyncio.wait({job.task}, timeout=grace)
+                try:
+                    await asyncio.wait_for(job.finished.wait(), timeout=grace)
+                except TimeoutError:
+                    pass
                 if job.state == "succeeded":
                     refreshed = SCHEDULER.prefix.estimate(scope, prompt)
                     if refreshed.seconds <= deadline - asyncio.get_running_loop().time():
@@ -799,13 +803,19 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
                     if refreshed.seconds <= limits.sync_seconds:
                         return await prefix_ready(send)
         if job.state in ("queued", "running"):
-            delay = job.warm_retry_after(SCHEDULER.clock()) if retry_eta else 15
+            delay = job.warm_retry_after(SCHEDULER.clock()) if retry_mode == "eta-v1" else 15
             err = scheduler_error(JobError(503, "prefix_warming",
                                   f"Local input cache is warming. Retry this conversation after {delay} seconds."), "openai")
             err.headers["retry-after"] = str(delay)
             err.headers["x-should-retry"] = "true"
             err.headers["x-portal-job-id"] = job.id
             err.headers["x-portal-job-status"] = job.state
+            if retry_mode == "status-v1":
+                # Harness 0.2 exposes the error JSON but drops response headers.
+                payload = json.loads(err.body)
+                payload["error"]["job_id"] = job.id
+                del err.headers["content-length"]
+                err = JSONResponse(payload, status_code=503, headers=err.headers)
         elif job.error == "context_length_exceeded":
             err = scheduler_error(JobError(400, job.error, "Input exceeds the model context."), "openai")
         elif job.state == "succeeded":
@@ -912,9 +922,9 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
         if (0 < remaining < observation.estimate.seconds
                 and (dsh_warm_mode == "dsh_warm" or (dsh_warm_mode == "history_warm" and history_id is not None))):
             observation.decision(dsh_warm_mode)
-            retry_eta = request.headers.get("x-portal-warm-retry") == "eta-v1"
+            retry_mode = request.headers.get("x-portal-warm-retry")
             if await enqueue_warm(send, observation, url, wire, scheduled_headers, key_headers, deadline,
-                                  retry_eta=retry_eta):
+                                  retry_mode=retry_mode):
                 return
             remaining = deadline - asyncio.get_running_loop().time()
         lane = SCHEDULER.try_sync(scope, observation.estimate, remaining, history_id)
