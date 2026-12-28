@@ -521,6 +521,10 @@ def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
             assert pending.headers["x-portal-error-code"] == "prefix_warming"
             assert b"warm-only" not in pending.content
             jid = pending.headers["x-portal-job-id"]
+            assert "job_id" not in pending.json()["error"]
+            polling = await http.post(OPENAI, json=continuation, headers={**DSH, "X-Portal-Warm-Retry": "status-v1"})
+            assert polling.json()["error"]["job_id"] == polling.headers["x-portal-job-id"] == jid
+            assert int(polling.headers["content-length"]) == len(polling.content)
             await asyncio.sleep(0.22)
             sched.jobs[jid].warm_seconds = 470.596
             repeat = await http.post(OPENAI, json=continuation, headers={**DSH, "X-Portal-Warm-Retry": "eta-v1"})
@@ -609,6 +613,8 @@ def test_harness_disconnect_only_detaches_waiter(monkeypatch):
             if req.method == "GET":
                 return httpx.Response(200, json={"data": [{"id": MODEL}]})
             calls.append(json.loads(req.content)["stream"])
+            if calls[-1]:
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=OPENAI_FIRST + OPENAI_DONE)
             started.set()
             await release.wait()
             return httpx.Response(200, json={**OPENAI_RESULT, "usage": {
@@ -621,9 +627,15 @@ def test_harness_disconnect_only_detaches_waiter(monkeypatch):
             disconnect.set()
             assert await asyncio.wait_for(task, 2) == []
             assert sched.long == 1
+            follow = payload("x" * 500000, stream=True)
+            follow["messages"].append({"role": "user", "content": "next"})
+            waiter = asyncio.create_task(invoke(app, OPENAI, follow, user_agent=DSH["user-agent"].encode()))
+            await asyncio.sleep(0.05)
+            assert not waiter.done()
             release.set()
             await until(lambda: sched.long == 0)
-            assert calls == [False] and sched.prefix.records
+            assert (await waiter)[0]["status"] == 200
+            assert calls == [False, True] and sched.prefix.records
 
     asyncio.run(test())
 

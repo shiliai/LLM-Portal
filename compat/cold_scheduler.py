@@ -10,7 +10,7 @@ import secrets
 import struct
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
 MIB = 1024 * 1024
@@ -346,6 +346,7 @@ class Job:
     task: asyncio.Task | None = None
     warm_prompt: Prompt | None = None
     warm_seconds: float = 0
+    finished: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     error: str | None = None
 
     def warm_retry_after(self, now: float) -> int:
@@ -553,6 +554,7 @@ class Scheduler:
         self.retained += job.retained_bytes
         job.operation = None
         job.state, job.result, job.error = state, result, error
+        job.finished.set()
         now = self.clock()
         retention = self.limits.result_seconds
         if job.warm_prompt is not None:
