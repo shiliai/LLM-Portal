@@ -737,9 +737,17 @@ async def warm_input(send, url, content, headers, scope, prompt):
                 and type(usage.get("prompt_tokens")) is int and usage["prompt_tokens"] > 0
                 and usage.get("completion_tokens") == 1):
             raise JobError(502, "warm_unconfirmed", "Prefill usage was not confirmed.")
-    SCHEDULER.prefix.success(scope, prompt)
+    SCHEDULER.prefix.success(scope, prompt, measured_tokens=usage["prompt_tokens"])
     metric("compat.scheduler.warmed", model=scope[2], prompt_tokens=usage["prompt_tokens"])
     await emit_response(send, 204, [], b"")
+    return True
+
+
+async def prefix_ready(send):
+    err = scheduler_error(JobError(503, "prefix_ready", "Input cache updated. Retry now."), "openai")
+    err.headers["retry-after"] = "1"
+    err.headers["x-should-retry"] = "true"
+    await emit_response(send, err.status_code, err.raw_headers, err.body)
     return True
 
 
@@ -754,13 +762,10 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
         if estimate.seconds <= deadline - asyncio.get_running_loop().time():
             observation.estimate = estimate
             return False
-        if estimate.common > observation.estimate.common and estimate.seconds < limits.sync_seconds:
-            err = scheduler_error(JobError(503, "prefix_ready", "Input cache updated. Retry now."), "openai")
-            err.headers["retry-after"] = "1"
-            err.headers["x-should-retry"] = "true"
-            await emit_response(send, err.status_code, err.raw_headers, err.body)
-            return True
-        if job is None:
+        if estimate.seconds < observation.estimate.seconds and estimate.seconds <= limits.sync_seconds:
+            return await prefix_ready(send)
+        new_warm = job is None
+        if new_warm:
             wire = dict(wire)
             for key in ("stream_options", "max_completion_tokens", "stop", "stop_sequences", "best_of"):
                 wire.pop(key, None)
@@ -779,6 +784,20 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
                 raise TimeoutError
             job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform,
                                    warm_prompt=prompt, warm_seconds=estimate.seconds)
+        # Older Harness builds ignore Retry-After. Join a fast prefill within
+        # the original deadline; asyncio.wait never cancels the shared task.
+        if (scope[2] in limits.dsh_warm_models and job.state == "running"
+                and job.task is not None and job.warm_prompt.messages == prompt.messages):
+            grace = min(12 if new_warm or retry_eta else 40, deadline - asyncio.get_running_loop().time() - 15)
+            if grace > 0:
+                await asyncio.wait({job.task}, timeout=grace)
+                if job.state == "succeeded":
+                    refreshed = SCHEDULER.prefix.estimate(scope, prompt)
+                    if refreshed.seconds <= deadline - asyncio.get_running_loop().time():
+                        observation.estimate = refreshed
+                        return False
+                    if refreshed.seconds <= limits.sync_seconds:
+                        return await prefix_ready(send)
         if job.state in ("queued", "running"):
             delay = job.warm_retry_after(SCHEDULER.clock()) if retry_eta else 15
             err = scheduler_error(JobError(503, "prefix_warming",

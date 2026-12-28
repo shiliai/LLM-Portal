@@ -10,7 +10,7 @@ import secrets
 import struct
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
 MIB = 1024 * 1024
@@ -140,6 +140,8 @@ class Prompt:
     message_bytes: int
     system_bytes: int
     first_user: bytes | None
+    # Difference between wire-size estimate and confirmed prefill usage.
+    calibration: int | None = None
 
     def overlap_bytes(self, other: Prompt) -> int:
         common = 0
@@ -254,20 +256,42 @@ class PrefixHistory:
     def estimate(self, scope: Scope, prompt: Prompt) -> Estimate:
         recent = self.records.get(scope, [])
         common = 0
+        confirmed = None
         for saved_at, observed in recent:
             if self.clock() - saved_at >= self.limits.prefix_ttl or observed.root != prompt.root:
                 continue
+            if (self.limits.prefix_credit and observed.calibration is not None
+                    and prompt.messages.startswith(observed.messages)
+                    and (confirmed is None or len(observed.messages) > len(confirmed.messages))):
+                confirmed = observed
             common = max(common, prompt.overlap_bytes(observed))
+        if confirmed is not None:
+            # Same tools/system and entire ordered message prefix. Only the
+            # appended bytes are new; never extrapolate a compression ratio.
+            common = confirmed.tokens - confirmed.calibration
+            total = common + max(0, prompt.tokens - confirmed.tokens)
+            credited = int(common * self.limits.prefix_credit)
+            return Estimate(total, common, total - credited, self.limits.seconds(total, credited))
         common = min(math.floor(common / self.limits.bytes_per_token), prompt.tokens)
         credited = min(prompt.tokens, int(common * self.limits.prefix_credit))
         return Estimate(prompt.tokens, common, prompt.tokens - credited, self.limits.seconds(prompt.tokens, credited))
 
-    def success(self, scope: Scope, prompt: Prompt, assistant=None):
+    def success(self, scope: Scope, prompt: Prompt, assistant=None, *, measured_tokens=None):
         saved = extended_prompt(prompt, assistant, self.limits.bytes_per_token)
         if len(saved.messages) > PREFIX_BYTES:
             return
         now = self.clock()
         recent = self.records.pop(scope, [])
+        if measured_tokens is not None:
+            saved = replace(saved, calibration=prompt.tokens - measured_tokens)
+        else:
+            # Preserve calibration when a successful streamed continuation
+            # replaces the ancestor. Never inherit from a merely similar job.
+            for at, old in recent:
+                if (old.calibration is not None and now - at < self.limits.prefix_ttl
+                        and old.root == prompt.root and prompt.messages.startswith(old.messages)):
+                    saved = replace(saved, calibration=old.calibration)
+                    break
         # 续写替换祖先；长短会话分别保留名额，避免同 Key 的短任务冲掉长前缀。
         keep = [(now, saved)]
         counts = [0, 0]
