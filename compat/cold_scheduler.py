@@ -321,7 +321,18 @@ class Job:
     result: JobResult | None = None
     task: asyncio.Task | None = None
     warm_prompt: Prompt | None = None
+    warm_seconds: float = 0
     error: str | None = None
+
+    def warm_retry_after(self, now: float) -> int:
+        # A queued job has not spent any of its own prefill budget yet.
+        # Once past the ETA, back off rather than burning retries in a burst.
+        if self.started is None:
+            return min(600, max(180, math.ceil(self.warm_seconds)))
+        remaining = self.warm_seconds - (now - self.started)
+        if remaining < 0:
+            return min(180, 15 + math.ceil(-remaining))
+        return min(600, max(15, math.ceil(remaining)))
 
     def public(self) -> dict:
         out = {"job_id": self.id, "status": self.state}
@@ -434,7 +445,7 @@ class Scheduler:
             self.sweep()
 
     def submit(self, scope: Scope, idem: str, fingerprint: bytes, size: int, operation: JobOperation,
-               *, warm_prompt: Prompt | None = None):
+               *, warm_prompt: Prompt | None = None, warm_seconds: float = 0):
         self.sweep()
         prior_id = self.ids.get((scope, idem))
         if prior_id is not None:
@@ -450,7 +461,7 @@ class Scheduler:
             raise JobError(429, "job_queue_full", "Async capacity is full. Poll an existing job or try again later.")
         now = self.clock()
         job = Job(secrets.token_urlsafe(24), scope, idem, fingerprint, now + self.limits.queue_seconds,
-                  size, operation, now, warm_prompt=warm_prompt)
+                  size, operation, now, warm_prompt=warm_prompt, warm_seconds=warm_seconds)
         self.jobs[job.id] = job
         self.ids[(scope, idem)] = job.id
         self.retained += size
