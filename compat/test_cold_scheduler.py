@@ -466,6 +466,21 @@ def test_auto_cold_then_hot_and_retry(monkeypatch):
     asyncio.run(test())
 
 
+def test_warm_retry_eta():
+    from cold_scheduler import Job
+    job = Job("id", ("key", "openai", MODEL), "idem", b"", 900, 0, None, 0, warm_seconds=470.596)
+    assert job.warm_retry_after(120) == 471
+    job.started = 120
+    assert job.warm_retry_after(120) == 471
+    assert job.warm_retry_after(420) == 171
+    assert job.warm_retry_after(589) == 15
+    assert job.warm_retry_after(620) == 45
+    assert job.warm_retry_after(1000) == 180
+    job.warm_seconds = 810
+    assert job.warm_retry_after(120) == 600
+    assert job.warm_retry_after(720) == 210
+
+
 @pytest.mark.parametrize("warm_mode", ["legacy", "model_history", "model_single"])
 def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
     async def test():
@@ -474,6 +489,7 @@ def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
 
         async def upstream(req):
             assert req.headers["authorization"] == HEADERS["Authorization"]
+            assert "x-portal-warm-retry" not in req.headers
             if req.method == "GET":
                 return httpx.Response(200, json={"data": [{"id": MODEL}]})
             body = json.loads(req.content)
@@ -505,7 +521,10 @@ def test_dsh_prewarm_dedup_and_resume(monkeypatch, capsys, warm_mode):
             assert b"warm-only" not in pending.content
             jid = pending.headers["x-portal-job-id"]
             await asyncio.sleep(0.22)
-            repeat = await http.post(OPENAI, json=continuation, headers=DSH)
+            sched.jobs[jid].warm_seconds = 470.596
+            repeat = await http.post(OPENAI, json=continuation, headers={**DSH, "X-Portal-Warm-Retry": "eta-v1"})
+            delay = int(repeat.headers["retry-after"])
+            assert 460 <= delay <= 471 and f"after {delay} seconds" in repeat.json()["error"]["message"]
             assert repeat.headers["x-portal-job-id"] == jid
             assert calls == [request["messages"]] and not sched.prefix.records and sched.long == 1
             assert (await http.post(OPENAI, headers=control_headers(jid, "status", "other"))).status_code == 404

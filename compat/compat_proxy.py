@@ -743,7 +743,7 @@ async def warm_input(send, url, content, headers, scope, prompt):
     return True
 
 
-async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadline):
+async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadline, *, retry_eta):
     scope, prompt = observation.scope, observation.prompt
     limits = SCHEDULER.limits
     try:
@@ -777,11 +777,13 @@ async def enqueue_warm(send, observation, url, wire, headers, key_headers, deadl
             digest = hashlib.sha256(prompt.root + prompt.messages).digest()
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError
-            job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform, warm_prompt=prompt)
+            job = SCHEDULER.submit(scope, "warm:" + digest.hex(), digest, size, perform,
+                                   warm_prompt=prompt, warm_seconds=estimate.seconds)
         if job.state in ("queued", "running"):
+            delay = job.warm_retry_after(SCHEDULER.clock()) if retry_eta else 15
             err = scheduler_error(JobError(503, "prefix_warming",
-                                  "Local input cache is warming. Retry this conversation after 15 seconds."), "openai")
-            err.headers["retry-after"] = "15"
+                                  f"Local input cache is warming. Retry this conversation after {delay} seconds."), "openai")
+            err.headers["retry-after"] = str(delay)
             err.headers["x-should-retry"] = "true"
             err.headers["x-portal-job-id"] = job.id
             err.headers["x-portal-job-status"] = job.state
@@ -891,7 +893,9 @@ def scheduled_proxy(request, url, proto, body, original, forwarded, headers, add
         if (0 < remaining < observation.estimate.seconds
                 and (dsh_warm_mode == "dsh_warm" or (dsh_warm_mode == "history_warm" and history_id is not None))):
             observation.decision(dsh_warm_mode)
-            if await enqueue_warm(send, observation, url, wire, scheduled_headers, key_headers, deadline):
+            retry_eta = request.headers.get("x-portal-warm-retry") == "eta-v1"
+            if await enqueue_warm(send, observation, url, wire, scheduled_headers, key_headers, deadline,
+                                  retry_eta=retry_eta):
                 return
             remaining = deadline - asyncio.get_running_loop().time()
         lane = SCHEDULER.try_sync(scope, observation.estimate, remaining, history_id)
