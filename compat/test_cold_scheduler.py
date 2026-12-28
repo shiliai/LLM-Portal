@@ -390,7 +390,7 @@ def test_deadline_ignores_prelude_and_waits_for_complete_nonstream(monkeypatch, 
     asyncio.run(test())
 
 
-async def invoke(app, path, body, *, on_response=lambda: None, disconnect=None):
+async def invoke(app, path, body, *, on_response=lambda: None, disconnect=None, user_agent=b"test"):
     disconnect = disconnect or asyncio.Event()
     sent_request = False
     captured = []
@@ -412,6 +412,7 @@ async def invoke(app, path, body, *, on_response=lambda: None, disconnect=None):
                "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
                "raw_path": path.encode(), "query_string": b"", "root_path": "",
                "headers": [(b"authorization", HEADERS["Authorization"].encode()),
+                           (b"user-agent", user_agent),
                            (b"content-type", b"application/json")],
                "client": ("127.0.0.1", 32000), "server": ("test", 8400)}, receive, send)
     return captured
@@ -569,7 +570,7 @@ def test_warm_retry_with_two_conversations_and_large_tool_definitions(monkeypatc
             return httpx.Response(200, json={**OPENAI_RESULT, "usage": {"prompt_tokens": 250000}})
 
         async with gateway(monkeypatch, upstream, dsh_warm_models={MODEL}, per_key=2,
-                           short_tokens=24576) as (http, sched, _):
+                           short_tokens=24576, sync_seconds=10) as (http, sched, _):
             tools = [{"type": "function", "function": {"name": "search", "description": "x" * 100000}}]
             a = {**history(1234), "tools": tools}
             b = {**history(1234, "b"), "tools": tools}
@@ -595,6 +596,70 @@ def test_warm_retry_with_two_conversations_and_large_tool_definitions(monkeypatc
             modified = prompt_from_body(retry, 3)
             assert sched.warm_match(scope, modified) is None
             assert sched.prefix.estimate(scope, modified).common < 1000
+
+    asyncio.run(test())
+
+
+def test_harness_disconnect_only_detaches_waiter(monkeypatch):
+    async def test():
+        started, release, disconnect = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            calls.append(json.loads(req.content)["stream"])
+            started.set()
+            await release.wait()
+            return httpx.Response(200, json={**OPENAI_RESULT, "usage": {
+                "prompt_tokens": 150000, "completion_tokens": 1}})
+
+        async with gateway(monkeypatch, upstream, dsh_warm_models={MODEL}) as (_, sched, app):
+            task = asyncio.create_task(invoke(app, OPENAI, payload("x" * 500000, stream=True),
+                                              disconnect=disconnect, user_agent=DSH["user-agent"].encode()))
+            await asyncio.wait_for(started.wait(), 2)
+            disconnect.set()
+            assert await asyncio.wait_for(task, 2) == []
+            assert sched.long == 1
+            release.set()
+            await until(lambda: sched.long == 0)
+            assert calls == [False] and sched.prefix.records
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("headers", [DSH, {**DSH, "X-Portal-Warm-Retry": "eta-v1"}])
+def test_harness_confirmed_large_prefill_resumes_without_client_retry(monkeypatch, headers):
+    async def test():
+        calls = []
+
+        async def upstream(req):
+            if req.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": MODEL}]})
+            body = json.loads(req.content)
+            calls.append(body["stream"])
+            if not body["stream"]:
+                return httpx.Response(200, json={**OPENAI_RESULT, "usage": {
+                    "prompt_tokens": 431980, "completion_tokens": 1}})
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=OPENAI_FIRST + OPENAI_DONE)
+
+        async with gateway(monkeypatch, upstream, dsh_warm_models={MODEL}, sync_seconds=59) as (http, sched, _):
+            body = payload("a" * 5600000, stream=True, tools=[{"description": "b" * 40000}])
+            response = await http.post(OPENAI, json=body, headers=headers)
+            assert response.status_code == 200 and response.content == OPENAI_FIRST + OPENAI_DONE
+            scope = next(iter(sched.jobs.values())).scope
+            body["messages"].append({"role": "user", "content": "continue"})
+            current = prompt_from_body(body, 3)
+            estimate = sched.prefix.estimate(scope, current)
+            assert estimate.common == 431980 and 431980 < estimate.total < 432010
+            assert estimate.seconds < 15
+            assert (await http.post(OPENAI, json=body, headers=DSH)).status_code == 200
+            assert calls == [False, True, True]
+            for changed in (dict(body, tools=[]), payload("z" * 5600000, tools=body["tools"])):
+                assert sched.prefix.estimate(scope, prompt_from_body(changed, 3)).common == 0
+            assert sched.prefix.estimate(("other", *scope[1:]), current).common == 0
+            sched.prefix.clock = lambda: math.inf
+            assert sched.prefix.estimate(scope, current).common == 0
 
     asyncio.run(test())
 
