@@ -12,7 +12,7 @@ function harness(statuses) {
   const ctx = {
     on(event, handler, options) { assert.ok(options.prepend); hooks[event] = handler; return () => {}; },
     effect() {},
-    get() { return { resolve: async () => ({ value: "fixture" }) }; },
+    get() { return { resolve: async ref => ({ value: ref }) }; },
   };
   apply(ctx, {}, {
     request: async (url, options) => {
@@ -46,6 +46,13 @@ for (const event of ["agent/request-error", "agent/request-finish"]) {
     assert.equal(await hooks[event](payload, assert.fail), undefined);
   });
 }
+
+test("Haitian polls only its own endpoint with its own key", async () => {
+  const { hooks, calls, payload } = harness(["succeeded"]);
+  await hooks["agent/request-error"]({ ...payload, provider: "ds-haitian" }, assert.fail);
+  assert.equal(calls[0].url, "https://private-haitian.forlander.ai:53288/v1/chat/completions");
+  assert.equal(calls[0].options.headers.Authorization, "Bearer DS_HAITIAN_API_KEY");
+});
 
 test("does not intercept other providers or failures", async () => {
   const { hooks, calls, payload } = harness([]);

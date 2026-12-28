@@ -4,7 +4,10 @@ export const name = "portal-warm";
 export const inject = ["agents", "credentials"];
 
 // Never take the destination or credential reference from the error body.
-const endpoint = "https://private-llm.forlander.ai:53299/v1/chat/completions";
+const routes = new Map([
+  ["ds-fulander", ["https://private-llm.forlander.ai:53299/v1/chat/completions", "DS_FULANDER_API_KEY"]],
+  ["ds-haitian", ["https://private-haitian.forlander.ai:53288/v1/chat/completions", "DS_HAITIAN_API_KEY"]],
+]);
 
 function warmJob(failure) {
   if (!failure || typeof failure.message !== "string" || failure.message.length > 2048) return;
@@ -22,7 +25,8 @@ export function apply(ctx, _config, { request = fetch, delay = sleep } = {}) {
     const { agent, turn, step, reason } = payload;
     const provider = payload.provider ?? payload.config?.provider;
     const id = warmJob(payload.failure ?? reason?.failure);
-    if (provider !== "ds-fulander" || !id || (reason && reason.kind !== "error")) return next();
+    if (!routes.has(provider) || !id || (reason && reason.kind !== "error")) return next();
+    const [endpoint, credential] = routes.get(provider);
 
     const signal = AbortSignal.any([payload.signal, lifetime.signal]);
     let state = steps.get(agent);
@@ -36,7 +40,7 @@ export function apply(ctx, _config, { request = fetch, delay = sleep } = {}) {
     let failures = 0;
     while (!signal.aborted && performance.now() < state.deadline) {
       try {
-        const key = (await ctx.get("credentials").resolve("DS_FULANDER_API_KEY"))?.value;
+        const key = (await ctx.get("credentials").resolve(credential))?.value;
         if (!key || signal.aborted) return;
         const response = await request(endpoint, {
           method: "POST", redirect: "error",

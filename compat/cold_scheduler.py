@@ -385,6 +385,7 @@ class Scheduler:
         self.prefix = PrefixHistory(limits, clock)
         self.probes: OrderedDict[Scope, float] = OrderedDict()
         self.history_probes: OrderedDict[Scope, dict[bytes, float]] = OrderedDict()
+        self.warm_misses: OrderedDict[tuple[Scope, bytes], float] = OrderedDict()
         self.jobs: dict[str, Job] = {}
         self.ids: dict[tuple[Scope, str], str] = {}
         self.retained = 0
@@ -522,6 +523,22 @@ class Scheduler:
         if job is None or job.scope[:2] != (owner, proto):
             raise JobError(404, "job_not_found", "No async job is available for this key and endpoint.")
         return job
+
+    def mark_warm_miss(self, scope: Scope, prompt: Prompt):
+        # Only the exact timed-out request loses its optimistic admission.
+        # Keep siblings, active work and explicit async results intact.
+        key = (scope, hashlib.sha256(prompt.root + prompt.messages).digest())
+        self.warm_misses[key] = self.clock() + self.limits.prefix_ttl
+        self.warm_misses.move_to_end(key)
+        while len(self.warm_misses) > 512:
+            self.warm_misses.popitem(last=False)
+        prior = self.ids.get((scope, "warm:" + key[1].hex()))
+        if prior and self.jobs[prior].state == "succeeded" and self.jobs[prior].task is None:
+            self._forget(self.jobs[prior])
+
+    def needs_rewarm(self, scope: Scope, prompt: Prompt) -> bool:
+        key = (scope, hashlib.sha256(prompt.root + prompt.messages).digest())
+        return self.warm_misses.get(key, -math.inf) > self.clock()
 
     def warm_match(self, scope: Scope, prompt: Prompt) -> Job | None:
         # Harness 会在重发时追加报错或新消息。近似匹配仅合并预热，不授予前缀信用。

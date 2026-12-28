@@ -51,7 +51,9 @@ COMPAT_SCHEDULER_SYNC_SECONDS=59
 
 预热保留输入，生成上限 1 token，计入上游用量。预热不执行工具、不保留生成正文。提交后后台独立运行，Harness 收到 HTTP 503 `prefix_warming`、`Retry-After: 15` 和 `x-portal-job-id`，可以稍后重发原请求。首次有效输出预算仍为 `SYNC_SECONDS`。同一凭证也可通过下方 status/cancel 接口查询或取消，成功结果为空（204）。只有上游确认处理了输入才记录前缀，实际回答仍由后续正常推理产生。
 
-**Fulander 长预热（优先）**：将 `clients/dsh/portal-warm.mjs` 放到 DSH 主机受信任的本地目录。在 web 的 cordis.patch.yml 顶层添加如下条目，并在 llm-pi-ai 的 ds-fulander provider 下合并 `headers: {X-Portal-Warm-Retry: status-v1}`。不要同时使用 eta-v1。
+**Fulander / Haitian 长预热（优先）**：将 `clients/dsh/portal-warm.mjs` 放到 DSH 主机受信任的本地目录。在 web 的 cordis.patch.yml 顶层添加如下条目，并在 llm-pi-ai 的 ds-fulander 或 ds-haitian provider 下合并 `headers: {X-Portal-Warm-Retry: status-v1}`。不要同时使用 eta-v1。
+
+允许自动预热的 Harness 长请求同步首输出超时后，下一次相同请求转入预热，跳过过于乐观的前缀估计。标记按凭证、协议、模型、完整输入指纹隔离，最多 512 条，沿用 PREFIX_TTL，确认预热后清除。未收到重试不会自行生成回答。
 
 ```yaml
 - insert:
@@ -59,7 +61,7 @@ COMPAT_SCHEDULER_SYNC_SECONDS=59
       name: /absolute/path/to/portal-warm.mjs
 ```
 
-启用后，预热 503 的 error 对象增加 job_id。插件只针对 ds-fulander，从 credentials 解析 DS_FULANDER_API_KEY，仅向固定 Fulander HTTPS 地址发送空体 status 请求，禁止重定向。每 5 秒查询一次，成功才重试；等待上限 2150 秒（涵盖默认排队与执行预算），同一步最多跟随 3 个不同任务。取消等待不会取消共享预热。上游真实失败、状态连续失败、任务丢失或超时仍会结束本轮。部署后确认插件挂载；回退时同时移除 insert 条目及该请求头。验证：`node --test clients/dsh/portal-warm.test.mjs`。
+启用后，预热 503 的 error 对象增加 job_id。插件按站点分别从 credentials 解析 DS_FULANDER_API_KEY 或 DS_HAITIAN_API_KEY，仅向对应站点的固定 HTTPS 地址发送空体 status 请求，禁止重定向。每 5 秒查询一次，成功才重试；等待上限 2150 秒（涵盖默认排队与执行预算），同一步最多跟随 3 个不同任务。取消等待不会取消共享预热。上游真实失败、状态连续失败、任务丢失或超时仍会结束本轮。部署后确认插件挂载；回退时同时移除 insert 条目及该请求头。验证：`node --test clients/dsh/portal-warm.test.mjs`。
 
 **不用插件的 DSH 0.4.0-rc.1（llm-pi-ai）**：在对应 provider 下合并以下字段。默认普通重试策略只接受不超过 10 秒的服务端提示，因此两个字段应同时配置。不要使用无限重试。
 
